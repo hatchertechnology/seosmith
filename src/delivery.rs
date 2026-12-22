@@ -138,7 +138,7 @@ impl Delivery {
                     let code = "htp_delivery_expired";
                     tracing::warn!(run_id=%id, code, "HTP delivery abandoned");
                 } else {
-                    tracing::warn!(run_id=%id,"HTP delivery deferred");
+                    tracing::warn!(run_id=%id,"HTP delivery failed");
                 }
             }
         }

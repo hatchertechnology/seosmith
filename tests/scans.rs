@@ -616,6 +616,15 @@ async fn thirtieth_failed_delivery_gives_up_with_htp_delivery_expired() -> Resul
     );
     assert_eq!(progress(&store).await?, failed("htp_delivery_expired"));
     assert!(store.pending().await?.is_none());
+
+    // `retry` itself says which failure gave the report up.
+    let (_, id) = saved_scan(&store).await?;
+    sqlx::query("UPDATE jobs SET attempts=28 WHERE id=?")
+        .bind(&id)
+        .execute(&store.0)
+        .await?;
+    assert!(!store.retry(&id, 28).await?);
+    assert!(store.retry(&id, 29).await?);
     Ok(())
 }
 

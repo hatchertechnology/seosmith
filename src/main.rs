@@ -597,6 +597,8 @@ async fn process_jobs(
                 tracing::error!(run_id=%id, code=JobErrorCode::StoreError.as_str(), "capture mode unavailable");
                 continue;
             };
+            // Read once, at the claim: a job that HTP's queue adopts as a scan
+            // while it is already running has no hang limit.
             let Ok(limit) = crawl_limit(&store, &request).await else {
                 fail_logged(&store, &id, JobErrorCode::StoreError).await;
                 tracing::error!(run_id=%id, code=JobErrorCode::StoreError.as_str(), "scan state unavailable");

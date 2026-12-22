@@ -345,7 +345,8 @@ impl Store {
         })
         .transpose()
     }
-    /// HTP has the scan's outcome.
+    /// HTP has the scan's outcome. Only for a scan that is
+    /// [`ScanProgress::Delivered`] or [`ScanProgress::Failed`].
     pub async fn close_scan(&self, id: &str) -> Result<()> {
         sqlx::query("UPDATE jobs SET scan='closed' WHERE id=? AND scan IS NOT NULL")
             .bind(id)
