@@ -2,7 +2,9 @@
 use anyhow::Result;
 use seosmith::{
     crawler,
+    families::types::CaptureMode,
     fetch::{Response, Transport},
+    model::Page,
     store::Store,
 };
 use sqlx::Row;
@@ -212,5 +214,26 @@ async fn jobs_not_from_htp_have_no_start_limit() -> Result<()> {
         store.recover().await?;
     }
     assert!(store.claim().await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_released_job_keeps_its_capture_mode_and_saved_pages() -> Result<()> {
+    let (_d, store) = store().await?;
+    let r = request(5, 0);
+    let id = r.request_id.to_string();
+    store.submit(&r).await?;
+    store.claim_with(CaptureMode::Wire2).await?.unwrap();
+    let page = Page {
+        url: r.url.to_string(),
+        ..Page::default()
+    };
+    store.save_page(&id, &page).await?;
+    store.release(&id).await?;
+    store.claim_with(CaptureMode::None).await?.unwrap();
+    assert_eq!(store.capture_mode(&id).await?, CaptureMode::Wire2);
+    let pages = store.pages(&id).await?;
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].url, page.url);
     Ok(())
 }

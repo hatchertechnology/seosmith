@@ -127,8 +127,8 @@ Only one crawl runs at a time, while the delivery worker runs independently. Job
 submission is limited to 100 queued/running/unacknowledged-report jobs. Page limits
 are 1..20,000; a separate `max_resources` budget (0..20,000, default 500) covers
 assets and external link observations. Resources do not consume the page budget. Deadlines 10..7200
-seconds, and request delays 1000..60000ms. Current deadlines include downtime
-between restarts. Fetching is HTTP only; scripts and form actions are never run.
+seconds, and request delays 1000..60000ms. A deadline counts crawl time only,
+not downtime between restarts. Fetching is HTTP only; scripts and form actions are never run.
 
 ## HTP push protocol
 

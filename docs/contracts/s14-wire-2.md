@@ -112,7 +112,7 @@ The receiver checks only the regular expression for `kind` (not table membership
 
 *New in families-v1 (section `reason` or `omitted_reason`, or an unknown reason):* `link_limit` (S05: more than 10,000 links, or a link-truncated page), `referrer_limit`, `sitemap_lookup_limit`, `sitemap_evidence_mismatch` (S03: a resumed job's sitemap run disagrees with the frontier's `in_sitemap` flag), `profile_unsupported`, `analysis_deadline`, `analyzer_row_limit`, `analyzer_error`, `capture_mode_changed`, `family_item_limit`, `family_byte_budget`, `report_byte_budget`.
 
-*Job error codes (`jobs.error`, not part of the wire):* `report_byte_limit`, `policy_manifest_limit`, `evidence_extension_limit`, `policy_extension_limit`, `population_mismatch`, `generation_invariant`, `store_error`, `crawl_internal_error` (fallback), `adapter_deadline_exceeded`.
+*Job error codes (`jobs.error`, not part of the wire):* `report_byte_limit`, `policy_manifest_limit`, `evidence_extension_limit`, `policy_extension_limit`, `population_mismatch`, `generation_invariant`, `store_error`, `crawl_internal_error` (fallback), `adapter_deadline_exceeded`, `too_many_attempts`.
 
 A section the producer cannot make valid is replaced by `unavailable` with `analyzer_error`; extensions degrade, they do not fail the report.
 
