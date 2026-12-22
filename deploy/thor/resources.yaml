@@ -73,7 +73,7 @@ spec:
             - |
               sleep 10
               for attempt in 1 2 3; do
-                public_status=$(curl -4 --noproxy '*' -sS -o /dev/null --max-time 10 -w '%{http_code}' https://htp-api-kerry-hatcher.fly.dev/ || true)
+                public_status=$(curl -4 --noproxy '*' -sS -o /dev/null --max-time 10 -w '%{http_code}' https://htp-api.hatchtech.dev/ || true)
                 [ "$public_status" = 200 ] || exit 1
                 private_status=$(curl -4 --noproxy '*' -ksS -o /dev/null --max-time 3 -w '%{http_code}' https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT}/ 2>/dev/null || true)
                 [ "$private_status" = 000 ] || exit 1
@@ -143,7 +143,7 @@ spec:
             # Schema-4 route: HTP 422 and 409 are terminal here. The legacy
             # /audits route keeps retrying them, so do not fall back to it.
             - name: HTP_INGEST_URL
-              value: https://htp-api-kerry-hatcher.fly.dev/integrations/seosmith/policy-audits
+              value: https://htp-api.hatchtech.dev/integrations/seosmith/policy-audits
           resources:
             requests:
               cpu: 250m
