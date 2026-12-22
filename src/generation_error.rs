@@ -30,6 +30,8 @@ pub enum JobErrorCode {
     StoreError,
     /// The operations adapter ran out of time.
     AdapterDeadlineExceeded,
+    /// An HTP scan was started too often without finishing or stopping cleanly.
+    TooManyAttempts,
 }
 
 impl JobErrorCode {
@@ -46,6 +48,7 @@ impl JobErrorCode {
             Self::GenerationInvariant => "generation_invariant",
             Self::StoreError => "store_error",
             Self::AdapterDeadlineExceeded => "adapter_deadline_exceeded",
+            Self::TooManyAttempts => "too_many_attempts",
         }
     }
 
@@ -62,6 +65,7 @@ impl JobErrorCode {
             Self::GenerationInvariant,
             Self::StoreError,
             Self::AdapterDeadlineExceeded,
+            Self::TooManyAttempts,
         ]
         .into_iter()
         .find(|code| code.as_str() == text)
@@ -156,7 +160,7 @@ pub(crate) use ensure_coded;
 mod tests {
     use super::*;
 
-    const ALL: [(JobErrorCode, &str); 9] = [
+    const ALL: [(JobErrorCode, &str); 10] = [
         (JobErrorCode::CrawlInternalError, "crawl_internal_error"),
         (JobErrorCode::ReportByteLimit, "report_byte_limit"),
         (JobErrorCode::PolicyManifestLimit, "policy_manifest_limit"),
@@ -172,6 +176,7 @@ mod tests {
             JobErrorCode::AdapterDeadlineExceeded,
             "adapter_deadline_exceeded",
         ),
+        (JobErrorCode::TooManyAttempts, "too_many_attempts"),
     ];
 
     #[test]

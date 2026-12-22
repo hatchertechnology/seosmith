@@ -136,6 +136,25 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
+        // `scan`: NULL is not from HTP, else `open` or `closed`.
+        for (name, sql) in [
+            (
+                "active_seconds",
+                "ALTER TABLE jobs ADD COLUMN active_seconds INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "starts",
+                "ALTER TABLE jobs ADD COLUMN starts INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("scan", "ALTER TABLE jobs ADD COLUMN scan TEXT"),
+        ] {
+            if !job_columns
+                .iter()
+                .any(|r| r.get::<String, _>("name") == name)
+            {
+                sqlx::query(sql).execute(&mut *tx).await?;
+            }
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -214,8 +233,15 @@ impl Store {
     /// Claims the oldest queued standard job. `mode` is written only when the job is
     /// claimed for the first time (`started_at IS NULL`); a recovered job keeps the
     /// mode it was first claimed with, so its evidence rows are never mixed.
+    ///
+    /// Every claim counts as a start until [`Self::release`] takes it back. An
+    /// open scan is failed instead of claimed for a fifth start.
     pub async fn claim_with(&self, mode: CaptureMode) -> Result<Option<CrawlRequest>> {
-        let value:Option<String>=sqlx::query_scalar("UPDATE jobs SET state='running', capture_mode=CASE WHEN started_at IS NULL THEN ? ELSE capture_mode END, started_at=coalesce(started_at,strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=(SELECT id FROM jobs WHERE state='queued' AND execution_mode='standard' ORDER BY created,id LIMIT 1) RETURNING request")
+        sqlx::query("UPDATE jobs SET state='failed',error=? WHERE state='queued' AND execution_mode='standard' AND scan='open' AND starts>=4")
+            .bind(JobErrorCode::TooManyAttempts.as_str())
+            .execute(&self.0)
+            .await?;
+        let value:Option<String>=sqlx::query_scalar("UPDATE jobs SET state='running', starts=starts+1, capture_mode=CASE WHEN started_at IS NULL THEN ? ELSE capture_mode END, started_at=coalesce(started_at,strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=(SELECT id FROM jobs WHERE state='queued' AND execution_mode='standard' ORDER BY created,id LIMIT 1) RETURNING request")
             .bind(mode.as_str())
             .fetch_optional(&self.0)
             .await?;
@@ -238,6 +264,42 @@ impl Store {
     }
     pub async fn claim(&self) -> Result<Option<CrawlRequest>> {
         self.claim_with(CaptureMode::None).await
+    }
+    /// Returns a running job to the queue after a clean stop, without counting
+    /// the start.
+    pub async fn release(&self, id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE jobs SET state='queued',starts=max(starts-1,0) WHERE id=? AND state='running'",
+        )
+        .bind(id)
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+    /// Whether the job is an HTP scan that is still open.
+    pub async fn is_open_scan(&self, id: &str) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT coalesce(scan='open',0) FROM jobs WHERE id=?")
+                .bind(id)
+                .fetch_one(&self.0)
+                .await?,
+        )
+    }
+    /// Crawl time used by this job so far; time offline is not counted.
+    pub async fn active_seconds(&self, id: &str) -> Result<u64> {
+        let seconds: i64 = sqlx::query_scalar("SELECT active_seconds FROM jobs WHERE id=?")
+            .bind(id)
+            .fetch_one(&self.0)
+            .await?;
+        Ok(u64::try_from(seconds)?)
+    }
+    pub async fn set_active_seconds(&self, id: &str, seconds: u64) -> Result<()> {
+        sqlx::query("UPDATE jobs SET active_seconds=? WHERE id=?")
+            .bind(i64::try_from(seconds)?)
+            .bind(id)
+            .execute(&self.0)
+            .await?;
+        Ok(())
     }
     pub async fn claim_local(&self, id: &str) -> Result<Option<CrawlRequest>> {
         let value: Option<String> = sqlx::query_scalar("UPDATE jobs SET state='local_running', started_at=coalesce(started_at,strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=? AND state='local_queued' AND execution_mode='local' RETURNING request")
