@@ -103,10 +103,12 @@ endpoint. HTTP proxy environment variables and delivery redirects are ignored.
 seosmith serve
 ```
 
-One service instance currently has one HTP ingestion credential, provisioned for
-one HTP website. Use separate instances/state volumes for independently scoped
-website credentials. The API credential is for a trusted backend/operator, not
-HTP end users. HTP must authorize any requested website before submitting a job.
+One service instance has one HTP ingestion credential. Without `HTP_SCANS_URL` it
+is provisioned for one HTP website; use separate instances/state volumes for
+independently scoped website credentials. With it, one worker credential serves
+every website (see "Taking scans from HTP"). The API credential is for a trusted
+backend/operator, not HTP end users. HTP must authorize any requested website
+before submitting a job.
 
 ## HTTP API
 
@@ -115,7 +117,7 @@ Requests and reports are JSON; protected responses have `Cache-Control: no-store
 
 | Method | Route | Behavior |
 | --- | --- | --- |
-| POST | `/v1/runs` | Submit the CrawlRequest above; 202 also for an identical retry; 409 for conflict/full queue |
+| POST | `/v1/runs` | Submit the CrawlRequest above; 202 also for an identical retry; 409 for conflict/full queue, or while `HTP_SCANS_URL` is set |
 | GET | `/v1/runs/{request_id}` | Crawl state, delivery state, attempts and sanitized error |
 | GET | `/v1/runs/{request_id}/report` | Immutable complete report, or 404 when not available |
 | POST | `/v1/runs/{request_id}/cancel` | Cancel queued/running work; completed runs are not cancelled |
@@ -170,14 +172,42 @@ Other HTTP errors, timeouts, redirects, oversized receipts, incorrect ID/digest 
 hour. A failed delivery never triggers another crawl. Reports are limited to
 16 MiB; oversized results stay checkpointed and require a smaller audit scope.
 Acknowledged local details expire after 30 days; compact idempotency records stay.
-Pending and rejected delivery data is never automatically expired. Rejected reports do
+Pending and rejected delivery data is never automatically expired (but see the
+send limit for HTP scans below). Rejected reports do
 not count against the delivery queue limit, but still consume storage; monitor the
 volume quota.
 
-Seosmith does not open an HTP connection into Thor or expose a public crawl API.
-Scheduling can initially submit jobs through the private API. An HTP scheduler
-can be added later without changing the push contract; this release has no
-built-in recurring scheduler or outbound job-claim protocol.
+The report of a scan that HTP asked for (below) is an exception to the retries: it
+is given up after 30 failed sends, about 24 hours, and the scan is reported as
+failed with `htp_delivery_expired`.
+
+## Taking scans from HTP
+
+HTP can keep the queue of website scans. Set `HTP_SCANS_URL` to turn this on in
+`serve`:
+
+```text
+HTP_SCANS_URL=https://htp-api.hatchtech.dev/integrations/seosmith/scans
+```
+
+It uses the `HTP_INGEST_TOKEN` credential and HTTPS only, and follows no
+redirect. All requests go out from Seosmith; HTP needs no connection to it.
+
+- When nothing is queued, running or undelivered, Seosmith asks for a scan every
+  30 seconds. The scan is saved before it starts.
+- Until the report is accepted or refused, it sends "still working" every 60
+  seconds. If HTP answers that the scan must stop, the crawl is cancelled and the
+  report is not sent.
+- A failure is reported to HTP with its fixed error code until HTP answers.
+- After an error, asking for a scan and reporting a failure slow down to once every
+  5 minutes at most. "Still working" keeps its 60 seconds.
+
+While the setting is present, HTP owns the queue: `POST /v1/runs` answers 409
+`{"error":"queue_owned_by_htp"}`. The status, report and cancel routes stay. To
+turn the feature off, unset `HTP_SCANS_URL` and restart.
+
+Without `HTP_SCANS_URL`, scheduling submits jobs through the private API.
+Seosmith exposes no public crawl API and has no scheduler of its own.
 
 ## Thor deployment
 

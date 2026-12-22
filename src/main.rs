@@ -11,6 +11,7 @@ use seosmith::{
     fetch::service_url,
     generation_error::{GenerationError, JobErrorCode},
     model::CrawlRequest,
+    scans::{ScanClient, ScanTiming, run_scans},
     store::Store,
 };
 use std::{
@@ -120,6 +121,14 @@ fn secret(name: &str) -> Result<String> {
     let value = value.trim().to_owned();
     ensure!(value.len() >= 32, "{name} must have at least 32 characters");
     Ok(value)
+}
+/// The client for HTP's scan queue; `None` unless `HTP_SCANS_URL` is set.
+fn scan_client() -> Result<Option<ScanClient>> {
+    let Ok(value) = std::env::var("HTP_SCANS_URL") else {
+        return Ok(None);
+    };
+    let base = service_url(&value, loopback_http_allowed(&value)).context("HTP_SCANS_URL")?;
+    ScanClient::new(base, secret("HTP_INGEST_TOKEN")?).map(Some)
 }
 async fn shutdown() {
     #[cfg(unix)]
@@ -429,9 +438,11 @@ async fn main() -> Result<()> {
             }
         }
         Command::Serve { bind } => {
+            let scan_client = scan_client()?;
             let app = App {
                 store: store.clone(),
                 token: secret("SEOSMITH_API_TOKEN")?,
+                scans_enabled: scan_client.is_some(),
             };
             let ingest = std::env::var("HTP_INGEST_URL").context("HTP_INGEST_URL is required")?;
             let endpoint = service_url(&ingest, loopback_http_allowed(&ingest))?;
@@ -472,6 +483,11 @@ async fn main() -> Result<()> {
                     tokio::select! {()=tokio::time::sleep(Duration::from_secs(5))=>{},_=push_stop.changed()=>break}
                 }
             });
+            let scans = scan_client.map(|client| {
+                tracing::info!("taking scans from HTP");
+                let timing = ScanTiming::default();
+                tokio::spawn(run_scans(store.clone(), client, timing, stop.subscribe()))
+            });
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!(%bind,"Seosmith ready");
             let mut service_stop = stop.subscribe();
@@ -484,6 +500,9 @@ async fn main() -> Result<()> {
                 .await?;
             worker.await??;
             push.await?;
+            if let Some(scans) = scans {
+                scans.await?;
+            }
         }
     }
     Ok(())

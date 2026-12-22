@@ -1,6 +1,12 @@
-//! HTP scans: working time and starts are counted per job.
+//! HTP scans: working time and starts are counted per job, and the task that
+//! takes scans from HTP, against a stand-in HTP.
 use anyhow::Result;
-use axum::{Json, Router, http::StatusCode, routing::post};
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+    http::{StatusCode, header},
+    routing::post,
+};
 use seosmith::{
     crawler,
     delivery::Delivery,
@@ -8,10 +14,16 @@ use seosmith::{
     fetch::{Response, Transport},
     generation_error::JobErrorCode,
     model::{CrawlRequest, DeliveryEnvelope, DeliveryReceipt, Page, Report},
+    scans::{ScanClient, ScanTiming, run_scans},
     store::{JobView, MAX_SCAN_DELIVERY_ATTEMPTS, ScanProgress, Store},
 };
 use sqlx::Row;
-use std::time::Duration;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{sync::watch, task::JoinHandle};
 use url::Url;
 
 #[path = "support/site.rs"]
@@ -651,5 +663,635 @@ async fn other_jobs_keep_retrying_after_thirty_attempts() -> Result<()> {
     let job = fail_one_send(&store, &id, 40).await?;
     assert_eq!((job.delivery_state.as_str(), job.attempts), ("pending", 41));
     assert_eq!(job.error.as_deref(), Some("htp_delivery_failed"));
+    Ok(())
+}
+
+// Taking scans from HTP.
+
+const TOKEN: &str = "stand-in-worker-token-0123456789abcdef";
+
+/// The answer the stand-in gives: a status and a body.
+type Answer = (u16, String);
+
+fn ok(body: &str) -> Answer {
+    (200, body.into())
+}
+fn nothing() -> Answer {
+    (204, String::new())
+}
+fn status(code: u16) -> Answer {
+    (code, String::new())
+}
+fn html() -> Answer {
+    ok("<!doctype html><title>Sign in</title>")
+}
+fn scan(r: &CrawlRequest) -> Answer {
+    ok(&serde_json::to_string(r).unwrap())
+}
+
+/// Scripted answers for one route: `next` first, then always `then`.
+struct Route {
+    next: VecDeque<Answer>,
+    then: Answer,
+}
+impl Route {
+    fn always(then: Answer) -> Self {
+        Self {
+            next: VecDeque::new(),
+            then,
+        }
+    }
+    fn take(&mut self) -> Answer {
+        self.next.pop_front().unwrap_or_else(|| self.then.clone())
+    }
+}
+
+struct Script {
+    claim: Route,
+    report: Route,
+    fail: Route,
+    /// Each request as "claim", "report <id>" or "fail <id> <code>".
+    calls: Vec<(Instant, String)>,
+    /// When set, the job row is read at each "still working".
+    watch: Option<Store>,
+    rows: Vec<(String, Option<String>)>,
+    /// How long a claim takes to answer.
+    claim_delay: Duration,
+}
+
+#[derive(Clone)]
+struct Htp {
+    script: Arc<Mutex<Script>>,
+    base: Url,
+}
+impl Htp {
+    async fn start() -> Result<Self> {
+        let script = Arc::new(Mutex::new(Script {
+            claim: Route::always(nothing()),
+            report: Route::always(ok(r#"{"continue":true}"#)),
+            fail: Route::always(ok(r#"{"ok":true}"#)),
+            calls: Vec::new(),
+            watch: None,
+            rows: Vec::new(),
+            claim_delay: Duration::ZERO,
+        }));
+        let app = Router::new()
+            .route("/scans/{*path}", post(stand_in))
+            .with_state(script.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}/scans", listener.local_addr()?).parse()?;
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Ok(Self { script, base })
+    }
+    fn set<T>(&self, change: impl FnOnce(&mut Script) -> T) -> T {
+        change(&mut self.script.lock().unwrap())
+    }
+    fn calls(&self, start: &str) -> Vec<(Instant, String)> {
+        self.set(|s| {
+            s.calls
+                .iter()
+                .filter(|(_, call)| call.starts_with(start))
+                .cloned()
+                .collect()
+        })
+    }
+    fn count(&self, start: &str) -> usize {
+        self.calls(start).len()
+    }
+    /// The failures reported so far, without their times.
+    fn fails(&self) -> Vec<String> {
+        self.calls("fail").into_iter().map(|c| c.1).collect()
+    }
+    /// Waits until `n` requests of this kind have arrived.
+    async fn wait(&self, start: &str, n: usize) {
+        eventually(|| async move { self.count(start) >= n }).await;
+    }
+    /// Waits for `n` more requests of this kind.
+    async fn more(&self, start: &str, n: usize) {
+        self.wait(start, self.count(start) + n).await;
+    }
+    fn client(&self) -> ScanClient {
+        ScanClient::new(self.base.clone(), TOKEN.into()).unwrap()
+    }
+}
+
+async fn stand_in(
+    State(script): State<Arc<Mutex<Script>>>,
+    request: Request,
+) -> (StatusCode, String) {
+    assert_eq!(
+        request.headers()[header::AUTHORIZATION],
+        format!("Bearer {TOKEN}")
+    );
+    let path = request
+        .uri()
+        .path()
+        .trim_start_matches("/scans/")
+        .to_owned();
+    let body = axum::body::to_bytes(request.into_body(), 1024)
+        .await
+        .unwrap();
+    let now = Instant::now();
+    let (answer, delay, store) = {
+        let mut s = script.lock().unwrap();
+        let parts: Vec<_> = path.split('/').collect();
+        let (call, answer, delay) = match parts[..] {
+            ["claim"] => ("claim".into(), s.claim.take(), s.claim_delay),
+            [id, "report"] => (format!("report {id}"), s.report.take(), Duration::ZERO),
+            [id, "fail"] => {
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let code = body["code"].as_str().unwrap();
+                (format!("fail {id} {code}"), s.fail.take(), Duration::ZERO)
+            }
+            _ => panic!("unknown route"),
+        };
+        let store = s.watch.clone().filter(|_| call.starts_with("report"));
+        s.calls.push((now, call));
+        (answer, delay, store)
+    };
+    if let Some(store) = store {
+        let row = sqlx::query_as("SELECT state,scan FROM jobs")
+            .fetch_one(&store.0)
+            .await
+            .unwrap();
+        script.lock().unwrap().rows.push(row);
+    }
+    tokio::time::sleep(delay).await;
+    (StatusCode::from_u16(answer.0).unwrap(), answer.1)
+}
+
+async fn eventually<F: Future<Output = bool>>(mut done: impl FnMut() -> F) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done().await {
+        assert!(Instant::now() < deadline, "did not happen in 30 s");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+fn fast() -> ScanTiming {
+    ScanTiming {
+        poll: ms(10),
+        heartbeat: ms(10),
+        idle: ms(10),
+        max_backoff: ms(80),
+    }
+}
+
+/// The running task. Dropping it tells the task to stop.
+struct Task {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+impl Task {
+    fn start(store: &Store, htp: &Htp, timing: ScanTiming) -> Self {
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(run_scans(store.clone(), htp.client(), timing, stopped));
+        Self { stop, task }
+    }
+    async fn stop(self) -> Result<()> {
+        assert!(!self.task.is_finished(), "the task ended by itself");
+        self.stop.send(true)?;
+        tokio::time::timeout(Duration::from_secs(10), self.task).await??;
+        Ok(())
+    }
+}
+
+async fn scan_column(store: &Store, id: &str) -> String {
+    sqlx::query_scalar("SELECT scan FROM jobs WHERE id=?")
+        .bind(id)
+        .fetch_one(&store.0)
+        .await
+        .unwrap()
+}
+
+async fn closed(store: &Store, id: &str) {
+    eventually(|| async { scan_column(store, id).await == "closed" }).await;
+}
+
+async fn job_count(store: &Store) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT count(*) FROM jobs")
+        .fetch_one(&store.0)
+        .await?)
+}
+
+/// An HTP answer to `claim`: one scan, then nothing.
+fn hand_out(htp: &Htp) -> (CrawlRequest, String) {
+    let r = request(5, 0);
+    let id = r.request_id.to_string();
+    htp.set(|s| s.claim.next.push_back(scan(&r)));
+    (r, id)
+}
+
+#[tokio::test]
+async fn the_default_timing_is_the_agreed_one() {
+    let t = ScanTiming::default();
+    let secs = [t.poll, t.heartbeat, t.idle, t.max_backoff].map(|d| d.as_secs());
+    assert_eq!(secs, [5, 60, 30, 300]);
+}
+
+#[tokio::test]
+async fn idle_asks_and_backs_off_on_errors_then_recovers() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    htp.set(|s| {
+        s.claim.next.extend([
+            nothing(),
+            status(401),
+            status(403),
+            status(503),
+            html(),
+            status(500),
+            status(503),
+            status(503),
+            status(503),
+        ]);
+    });
+    let timing = ScanTiming {
+        max_backoff: ms(640),
+        ..fast()
+    };
+    let task = Task::start(&store, &htp, timing);
+    htp.wait("claim", 16).await;
+    let at: Vec<_> = htp.calls("claim").into_iter().map(|c| c.0).collect();
+    let gaps: Vec<_> = at.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps[0] >= ms(10), "idle: {gaps:?}");
+    for (gap, least) in gaps[1..9].iter().zip([20, 40, 80, 160, 320, 640, 640, 640]) {
+        assert!(*gap >= ms(least), "back-off: {gaps:?}");
+    }
+    assert!(gaps[8] < ms(1280), "not capped: {gaps:?}");
+    // Without the reset these six waits would take 3.8 s.
+    assert!(at[15] - at[9] < ms(2000), "not reset: {gaps:?}");
+    task.stop().await
+}
+
+#[tokio::test]
+async fn a_claimed_scan_is_saved_before_anything_else() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    let (r, id) = hand_out(&htp);
+    htp.set(|s| s.watch = Some(store.clone()));
+    // The first "still working" does not wait for a heartbeat to pass.
+    let timing = ScanTiming {
+        heartbeat: Duration::from_secs(600),
+        ..fast()
+    };
+    let task = Task::start(&store, &htp, timing);
+    eventually(|| async { htp.set(|s| !s.rows.is_empty()) }).await;
+    assert_eq!(
+        htp.set(|s| s.rows[0].clone()),
+        ("queued".into(), Some("open".into()))
+    );
+    assert_eq!(htp.calls("")[1].1, format!("report {id}"));
+    assert_eq!(store.claim().await?, Some(r));
+    tokio::time::sleep(ms(100)).await;
+    assert_eq!(
+        htp.count("report"),
+        1,
+        "the next one waits for the heartbeat"
+    );
+    task.stop().await
+}
+
+#[tokio::test]
+async fn no_claim_while_a_scan_or_other_job_is_unfinished() -> Result<()> {
+    let (_d, store) = store().await?;
+    let other = request(5, 0);
+    store.submit(&other).await?;
+    let htp = Htp::start().await?;
+    let (_, id) = hand_out(&htp);
+    let task = Task::start(&store, &htp, fast());
+    tokio::time::sleep(ms(150)).await;
+    assert_eq!(htp.count(""), 0, "an operator's job is queued");
+    assert!(store.cancel(&other.request_id.to_string()).await?);
+    htp.wait("report", 5).await;
+    assert_eq!(htp.count("claim"), 1);
+    assert_eq!(scan_column(&store, &id).await, "open");
+    task.stop().await
+}
+
+#[tokio::test]
+async fn still_working_is_sent_during_a_crawl_and_until_delivery() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    let (r, id) = hand_out(&htp);
+    let task = Task::start(&store, &htp, fast());
+    htp.wait("report", 1).await;
+    assert_eq!(store.claim().await?.unwrap().request_id, r.request_id);
+    // Errors on "still working" never stop the crawl.
+    htp.set(|s| {
+        s.report.next.extend([
+            status(401),
+            status(503),
+            html(),
+            ok(r#"{"continue":"no"}"#),
+            ok("[false]"),
+            ok("{}"),
+        ]);
+    });
+    htp.more("report", 10).await;
+    assert_eq!(view(&store, &id).await?.state, "running");
+    store.release(&id).await?;
+    save_report(&store, &r, "completed").await?;
+    let (_, _, sha, _) = store.pending().await?.unwrap();
+    htp.more("report", 3).await;
+    assert_eq!(scan_column(&store, &id).await, "open");
+    store.delivered(&id, &sha).await?;
+    closed(&store, &id).await;
+    let reports = htp.count("report");
+    htp.more("claim", 3).await;
+    assert_eq!(htp.count("report"), reports);
+    assert_eq!(htp.count("fail"), 0);
+    task.stop().await
+}
+
+#[tokio::test]
+async fn an_error_on_still_working_does_not_delay_the_next_one() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    hand_out(&htp);
+    htp.set(|s| s.report = Route::always(status(503)));
+    let timing = ScanTiming {
+        idle: Duration::from_secs(600),
+        max_backoff: Duration::from_secs(600),
+        ..fast()
+    };
+    let task = Task::start(&store, &htp, timing);
+    htp.wait("report", 5).await;
+    task.stop().await
+}
+
+#[tokio::test]
+async fn continue_false_stops_the_scan_and_the_next_claim_follows() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    let (_, id) = hand_out(&htp);
+    let (next, next_id) = hand_out(&htp);
+    htp.set(|s| s.report.next.push_back(ok(r#"{"continue":false}"#)));
+    // The first crawl has not noticed the stop when the next scan is taken.
+    let task = Task::start(&store, &htp, fast());
+    htp.wait("claim", 2).await;
+    htp.wait(&format!("report {next_id}"), 1).await;
+    assert_eq!(view(&store, &id).await?.state, "cancelled");
+    assert_eq!(scan_column(&store, &id).await, "closed");
+    assert_eq!(htp.count(&format!("report {id}")), 1);
+    assert_eq!(store.claim().await?, Some(next));
+    task.stop().await
+}
+
+async fn failed_scan(store: &Store, htp: &Htp, code: JobErrorCode) -> Result<String> {
+    let (_, id) = hand_out(htp);
+    htp.wait("report", 1).await;
+    store.claim().await?.unwrap();
+    store.fail_with(&id, code).await?;
+    Ok(id)
+}
+
+#[tokio::test]
+async fn a_local_failure_is_reported_until_htp_answers() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    // An answer of 200 that is not HTP's does not count either.
+    htp.set(|s| s.fail.next.extend([status(503), status(503), html()]));
+    let task = Task::start(&store, &htp, fast());
+    let id = failed_scan(&store, &htp, JobErrorCode::ReportByteLimit).await?;
+    closed(&store, &id).await;
+    let sent = format!("fail {id} report_byte_limit");
+    assert_eq!(htp.fails(), vec![sent; 4]);
+    htp.more("claim", 1).await;
+    task.stop().await
+}
+
+#[tokio::test]
+async fn still_working_goes_on_while_a_failure_cannot_be_reported() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    htp.set(|s| s.fail = Route::always(status(503)));
+    let timing = ScanTiming {
+        idle: ms(500),
+        max_backoff: Duration::from_secs(600),
+        ..fast()
+    };
+    let task = Task::start(&store, &htp, timing);
+    let id = failed_scan(&store, &htp, JobErrorCode::StoreError).await?;
+    htp.wait("fail", 1).await;
+    htp.more("report", 5).await;
+    assert_eq!(scan_column(&store, &id).await, "open");
+    // HTP can still end the scan.
+    htp.set(|s| s.report = Route::always(ok(r#"{"continue":false}"#)));
+    closed(&store, &id).await;
+    task.stop().await
+}
+
+#[tokio::test]
+async fn a_code_htp_cannot_take_is_sent_as_crawl_internal_error() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    let task = Task::start(&store, &htp, fast());
+    // A saved text that is not a code is never sent.
+    let (_, id) = hand_out(&htp);
+    htp.wait("report", 1).await;
+    store.claim().await?.unwrap();
+    sqlx::query("UPDATE jobs SET state='failed',error='Not a code!' WHERE id=?")
+        .bind(&id)
+        .execute(&store.0)
+        .await?;
+    closed(&store, &id).await;
+    assert_eq!(htp.fails(), [format!("fail {id} crawl_internal_error")]);
+    // A code that HTP refuses is replaced.
+    htp.set(|s| {
+        s.calls.clear();
+        s.fail.next.push_back(status(400));
+    });
+    let id = failed_scan(&store, &htp, JobErrorCode::StoreError).await?;
+    closed(&store, &id).await;
+    assert_eq!(
+        htp.fails(),
+        [
+            format!("fail {id} store_error"),
+            format!("fail {id} crawl_internal_error")
+        ]
+    );
+    task.stop().await
+}
+
+#[tokio::test]
+async fn an_invalid_request_is_failed_with_invalid_scan_request() -> Result<()> {
+    let (_d, store) = store().await?;
+    let stored = request(5, 0);
+    store.submit(&stored).await?;
+    assert!(store.cancel(&stored.request_id.to_string()).await?);
+    let htp = Htp::start().await?;
+    let mut no_pages = request(5, 0);
+    no_pages.max_pages = 0;
+    let mut plain = request(5, 0);
+    plain.url = "http://site.invalid/".parse()?;
+    let mut conflict = stored.clone();
+    conflict.max_pages = 6;
+    htp.set(|s| {
+        s.claim
+            .next
+            .extend([&no_pages, &plain, &conflict].map(scan));
+        s.fail.next.push_back(status(503));
+    });
+    let task = Task::start(&store, &htp, fast());
+    htp.wait("fail", 4).await;
+    htp.more("claim", 3).await;
+    let sent = |r: &CrawlRequest| format!("fail {} invalid_scan_request", r.request_id);
+    assert_eq!(
+        htp.fails(),
+        [
+            sent(&no_pages),
+            sent(&no_pages),
+            sent(&plain),
+            sent(&conflict)
+        ]
+    );
+    assert_eq!(job_count(&store).await?, 1, "no job created");
+    assert_eq!(store.open_scan().await?, None);
+    task.stop().await
+}
+
+#[tokio::test]
+async fn a_refusal_that_htp_never_takes_does_not_stop_the_claims() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    let mut bad = request(5, 0);
+    bad.max_pages = 0;
+    htp.set(|s| {
+        s.claim.next.push_back(scan(&bad));
+        s.fail = Route::always(status(503));
+    });
+    let task = Task::start(&store, &htp, fast());
+    htp.wait("claim", 3).await;
+    assert_eq!(htp.count("fail"), 3);
+    task.stop().await
+}
+
+#[tokio::test]
+async fn html_with_status_200_is_an_error_not_a_stop() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    // A valid scan in too long an answer is not read.
+    let padded = format!("{}{}", " ".repeat(17 * 1024), scan(&request(5, 0)).1);
+    htp.set(|s| {
+        s.claim
+            .next
+            .extend([html(), ok(r#"{"request_id":1}"#), ok(&padded)]);
+        s.report = Route::always(html());
+    });
+    let (_, id) = hand_out(&htp);
+    let task = Task::start(&store, &htp, fast());
+    htp.wait("report", 5).await;
+    assert_eq!(htp.count("claim"), 4);
+    assert_eq!(htp.count("fail"), 0);
+    assert_eq!(view(&store, &id).await?.state, "queued");
+    assert_eq!(scan_column(&store, &id).await, "open");
+    task.stop().await
+}
+
+#[tokio::test]
+async fn a_restart_resumes_the_open_scan_without_a_new_claim() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("s.sqlite");
+    let path = path.to_str().unwrap();
+    let r = request(5, 0);
+    let id = r.request_id.to_string();
+    let store = Store::open(path).await?;
+    store.submit_scan(&r).await?;
+    store.claim().await?.unwrap();
+    store.0.close().await;
+    let store = Store::open(path).await?;
+    store.recover().await?;
+    let htp = Htp::start().await?;
+    let task = Task::start(&store, &htp, fast());
+    htp.wait(&format!("report {id}"), 3).await;
+    assert_eq!(htp.count("claim"), 0);
+    task.stop().await
+}
+
+#[tokio::test]
+async fn stop_is_noticed_during_a_request_and_a_wait() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    htp.set(|s| s.claim_delay = Duration::from_secs(600));
+    let task = Task::start(&store, &htp, fast());
+    htp.wait("claim", 1).await;
+    // The client gives up after 10 s, so this is the stop, not the time limit.
+    let asked = Instant::now();
+    task.stop().await?;
+    assert!(asked.elapsed() < Duration::from_secs(5));
+
+    htp.set(|s| s.claim_delay = Duration::ZERO);
+    let slow = ScanTiming {
+        poll: Duration::from_secs(600),
+        ..fast()
+    };
+    let task = Task::start(&store, &htp, slow);
+    htp.more("claim", 1).await;
+    task.stop().await
+}
+
+#[tokio::test]
+async fn client_errors_name_neither_the_address_nor_the_token() -> Result<()> {
+    let htp = Htp::start().await?;
+    htp.set(|s| {
+        s.claim = Route::always(status(503));
+    });
+    let unreachable = ScanClient::new("http://127.0.0.1:1/scans".parse()?, TOKEN.into())?;
+    for client in [htp.client(), unreachable] {
+        let error = client.claim().await.unwrap_err();
+        let text = format!("{error:#} {error:?}");
+        assert!(
+            !text.contains("127.0.0.1") && !text.contains(TOKEN),
+            "{text}"
+        );
+    }
+    assert!(ScanClient::new(htp.base.clone(), "short".into()).is_err());
+    Ok(())
+}
+
+/// `serve` itself: `HTP_SCANS_URL` starts the task and closes `POST /v1/runs`.
+#[cfg(feature = "local-e2e")]
+#[tokio::test]
+async fn serve_takes_scans_from_htp_scans_url() -> Result<()> {
+    struct Serve(std::process::Child);
+    impl Drop for Serve {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let htp = Htp::start().await?;
+    let address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let _serve = Serve(
+        std::process::Command::new(env!("CARGO_BIN_EXE_seosmith"))
+            .env_clear()
+            .env("SEOSMITH_API_TOKEN", TOKEN)
+            .env("HTP_INGEST_URL", "http://127.0.0.1:1/ingest")
+            .env("HTP_INGEST_TOKEN", TOKEN)
+            .env("HTP_SCANS_URL", htp.base.as_str())
+            .arg("--database")
+            .arg(dir.path().join("db.sqlite"))
+            .args(["serve", "--bind", &address.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?,
+    );
+    htp.wait("claim", 1).await;
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let submit = client
+        .post(format!("http://{address}/v1/runs"))
+        .bearer_auth(TOKEN)
+        .json(&request(5, 0));
+    eventually(|| async {
+        let answer = submit.try_clone().unwrap().send().await;
+        answer.is_ok_and(|a| a.status() == 409)
+    })
+    .await;
     Ok(())
 }

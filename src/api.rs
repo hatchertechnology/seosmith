@@ -15,6 +15,8 @@ use uuid::Uuid;
 pub struct App {
     pub store: Store,
     pub token: String,
+    /// HTP owns the queue, so this API takes no new runs.
+    pub scans_enabled: bool,
 }
 pub fn router(app: App) -> Router {
     Router::new()
@@ -52,6 +54,13 @@ async fn authorize(State(app): State<App>, request: Request, next: Next) -> Resp
     response
 }
 async fn submit(State(app): State<App>, Json(r): Json<CrawlRequest>) -> Response {
+    if app.scans_enabled {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"queue_owned_by_htp"})),
+        )
+            .into_response();
+    }
     if r.validate().is_err() {
         return (
             StatusCode::BAD_REQUEST,

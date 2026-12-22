@@ -34,6 +34,16 @@ impl std::fmt::Display for ReportTooLarge {
     }
 }
 impl std::error::Error for ReportTooLarge {}
+
+/// The request id already names a job with another request or execution mode.
+#[derive(Debug)]
+pub struct RequestConflict(&'static str);
+impl std::fmt::Display for RequestConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for RequestConflict {}
 #[derive(serde::Serialize)]
 pub struct JobView {
     pub request_id: String,
@@ -222,7 +232,7 @@ impl Store {
         {
             ensure!(
                 serde_json::from_str::<CrawlRequest>(&old)? == *r,
-                "request_id conflict"
+                RequestConflict("request_id conflict")
             );
             ensure!(
                 !local
@@ -230,7 +240,9 @@ impl Store {
                         || (old_mode.is_none()
                             && (old_report.is_some()
                                 || (old_delivery == "delivered" && old_hash.is_some())))),
-                "request_id belongs to another or unknown execution mode; use a new request ID"
+                RequestConflict(
+                    "request_id belongs to another or unknown execution mode; use a new request ID"
+                )
             );
             if scan {
                 // The right-hand sides all read the row as it was.
