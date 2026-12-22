@@ -7,10 +7,24 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use std::{path::Path, time::Duration};
+use uuid::Uuid;
 type FrontierCheckpoint = (Option<String>, Option<String>, i64, bool, bool);
 
 #[derive(Clone)]
 pub struct Store(pub SqlitePool);
+
+/// An HTP scan's report is given up at this many failed deliveries: about 24
+/// hours of trying, since the back-off grows to one hour.
+pub const MAX_SCAN_DELIVERY_ATTEMPTS: i64 = 30;
+
+/// Where an open HTP scan stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanProgress {
+    Working,
+    Delivered,
+    /// The fixed error code to report to HTP.
+    Failed(String),
+}
 
 #[derive(Debug)]
 pub struct ReportTooLarge;
@@ -174,12 +188,19 @@ impl Store {
         Ok(())
     }
     pub async fn submit(&self, r: &CrawlRequest) -> Result<bool> {
-        self.submit_mode(r, false).await
+        self.submit_mode(r, false, false).await
     }
     pub async fn submit_local(&self, r: &CrawlRequest) -> Result<bool> {
-        self.submit_mode(r, true).await
+        self.submit_mode(r, true, false).await
     }
-    async fn submit_mode(&self, r: &CrawlRequest, local: bool) -> Result<bool> {
+    /// Saves a scan that HTP handed out and marks it open. A job that already
+    /// has this id and request is not crawled again: its outcome is kept, and a
+    /// delivered report is queued to be sent once more.
+    pub async fn submit_scan(&self, r: &CrawlRequest) -> Result<()> {
+        self.submit_mode(r, false, true).await?;
+        Ok(())
+    }
+    async fn submit_mode(&self, r: &CrawlRequest, local: bool, scan: bool) -> Result<bool> {
         r.validate()?;
         let id = r.request_id.to_string();
         let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
@@ -211,15 +232,29 @@ impl Store {
                                 || (old_delivery == "delivered" && old_hash.is_some())))),
                 "request_id belongs to another or unknown execution mode; use a new request ID"
             );
+            if scan {
+                // The right-hand sides all read the row as it was.
+                sqlx::query("UPDATE jobs SET scan='open',
+                    delivery_state=CASE WHEN delivery_state!='delivered' THEN delivery_state WHEN report IS NULL THEN 'rejected' ELSE 'pending' END,
+                    error=CASE WHEN delivery_state='delivered' AND report IS NULL THEN 'report_unavailable' ELSE error END,
+                    attempts=CASE WHEN delivery_state='delivered' THEN 0 ELSE attempts END,
+                    next_attempt=CASE WHEN delivery_state='delivered' THEN 0 ELSE next_attempt END
+                    WHERE id=?")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+            }
             return Ok(false);
         }
         let n:i64=sqlx::query_scalar("SELECT count(*) FROM jobs WHERE state IN ('queued','running','local_queued','local_running') OR (report IS NOT NULL AND delivery_state NOT IN ('delivered','rejected'))").fetch_one(&mut *tx).await?;
         ensure!(n < 100, "queue full");
-        sqlx::query("INSERT INTO jobs(id,request,state,execution_mode) VALUES(?,?,?,?)")
+        sqlx::query("INSERT INTO jobs(id,request,state,execution_mode,scan) VALUES(?,?,?,?,?)")
             .bind(&id)
             .bind(serde_json::to_string(r)?)
             .bind(if local { "local_queued" } else { "queued" })
             .bind(if local { "local" } else { "standard" })
+            .bind(scan.then_some("open"))
             .execute(&mut *tx)
             .await?;
         sqlx::query("INSERT INTO frontier(job_id,url,depth,in_sitemap) VALUES(?,?,0,0)")
@@ -284,6 +319,60 @@ impl Store {
                 .fetch_one(&self.0)
                 .await?,
         )
+    }
+    /// The scan HTP is waiting for, if any.
+    pub async fn open_scan(&self) -> Result<Option<(Uuid, ScanProgress)>> {
+        let row = sqlx::query("SELECT id,state,delivery_state,error,report IS NOT NULL AS saved FROM jobs WHERE scan='open' ORDER BY created,id LIMIT 1")
+            .fetch_optional(&self.0)
+            .await?;
+        row.map(|r| {
+            let state: String = r.try_get("state")?;
+            let delivery: String = r.try_get("delivery_state")?;
+            let error: Option<String> = r.try_get("error")?;
+            let failed = || {
+                let code =
+                    error.unwrap_or_else(|| JobErrorCode::CrawlInternalError.as_str().into());
+                ScanProgress::Failed(code)
+            };
+            let progress = match delivery.as_str() {
+                "delivered" => ScanProgress::Delivered,
+                "rejected" => failed(),
+                _ if state == "cancelled" => ScanProgress::Failed("stopped_by_operator".into()),
+                _ if state == "failed" && !r.try_get::<bool, _>("saved")? => failed(),
+                _ => ScanProgress::Working,
+            };
+            Ok((r.try_get::<String, _>("id")?.parse()?, progress))
+        })
+        .transpose()
+    }
+    /// HTP has the scan's outcome.
+    pub async fn close_scan(&self, id: &str) -> Result<()> {
+        sqlx::query("UPDATE jobs SET scan='closed' WHERE id=? AND scan IS NOT NULL")
+            .bind(id)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+    /// HTP no longer wants the scan: cancels its crawl and withholds an unsent
+    /// report for good. One statement, so no send or crawl sees half of it.
+    pub async fn stop_scan(&self, id: &str) -> Result<()> {
+        sqlx::query("UPDATE jobs SET scan='closed',
+            state=CASE WHEN state IN ('queued','running') THEN 'cancelled' ELSE state END,
+            delivery_state=CASE WHEN report IS NOT NULL AND delivery_state='pending' THEN 'rejected' ELSE delivery_state END,
+            error=CASE WHEN report IS NOT NULL AND delivery_state='pending' THEN 'stopped_by_operator' ELSE error END
+            WHERE id=? AND scan IS NOT NULL")
+            .bind(id)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+    /// True when there is nothing to finish before asking HTP for another scan:
+    /// no queued or running job, no unsent report and no open scan. A closed
+    /// scan's report is never sent, so it does not count.
+    pub async fn idle(&self) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM jobs WHERE state IN ('queued','running','local_queued','local_running') OR scan='open' OR (scan IS NULL AND report IS NOT NULL AND delivery_state NOT IN ('delivered','rejected')))")
+            .fetch_one(&self.0)
+            .await?)
     }
     /// Crawl time used by this job so far; time offline is not counted.
     pub async fn active_seconds(&self, id: &str) -> Result<u64> {
@@ -758,10 +847,11 @@ impl Store {
     pub async fn pending(&self) -> Result<Option<(String, String, String, i64)>> {
         // Pick the id first: the ORDER BY sorter then carries only the key, never the
         // multi-megabyte report, so it cannot outgrow its memory budget and spill.
-        let Some(id): Option<String> = sqlx::query_scalar("SELECT id FROM jobs WHERE report IS NOT NULL AND (execution_mode='standard' OR execution_mode IS NULL) AND delivery_state='pending' AND next_attempt<=unixepoch() ORDER BY created,id LIMIT 1").fetch_optional(&self.0).await? else {
+        // A scan that is closed or cancelled is never sent.
+        let Some(id): Option<String> = sqlx::query_scalar("SELECT id FROM jobs WHERE report IS NOT NULL AND (execution_mode='standard' OR execution_mode IS NULL) AND delivery_state='pending' AND next_attempt<=unixepoch() AND (scan IS NULL OR (scan='open' AND state!='cancelled')) ORDER BY created,id LIMIT 1").fetch_optional(&self.0).await? else {
             return Ok(None);
         };
-        let row = sqlx::query("SELECT id,report,report_hash,attempts FROM jobs WHERE id=? AND report IS NOT NULL AND delivery_state='pending'")
+        let row = sqlx::query("SELECT id,report,report_hash,attempts FROM jobs WHERE id=? AND report IS NOT NULL AND delivery_state='pending' AND (scan IS NULL OR (scan='open' AND state!='cancelled'))")
             .bind(&id)
             .fetch_optional(&self.0)
             .await?;
@@ -799,25 +889,44 @@ impl Store {
             .execute(&self.0)
             .await?
             .rows_affected();
-        ensure!(n == 1, "delivery state or hash mismatch");
+        // A scan stopped while its report was in flight is already settled.
+        let settled = n == 0
+            && sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=? AND report_hash=? AND scan IS NOT NULL AND delivery_state='rejected')")
+                .bind(id)
+                .bind(sha)
+                .fetch_one(&self.0)
+                .await?;
+        ensure!(n == 1 || settled, "delivery state or hash mismatch");
         Ok(())
     }
-    pub async fn retry(&self, id: &str, attempt: i64) -> Result<()> {
+    /// Schedules another send. Returns true when this failure instead gave up an
+    /// HTP scan's report, as `htp_delivery_expired`.
+    pub async fn retry(&self, id: &str, attempt: i64) -> Result<bool> {
         let seconds = 30_i64
             .saturating_mul(2_i64.saturating_pow(u32::try_from(attempt.min(7))?))
             .min(3600);
-        sqlx::query("UPDATE jobs SET attempts=attempts+1,next_attempt=unixepoch()+?,error='htp_delivery_failed' WHERE id=?").bind(seconds).bind(id).execute(&self.0).await?;
-        Ok(())
+        // A scan that was stopped during the send is left as the stop wrote it.
+        let delivery: Option<String> = sqlx::query_scalar("UPDATE jobs SET attempts=attempts+1,next_attempt=unixepoch()+?1,
+            delivery_state=CASE WHEN scan IS NOT NULL AND attempts+1>=?2 THEN 'rejected' ELSE delivery_state END,
+            error=CASE WHEN scan IS NOT NULL AND attempts+1>=?2 THEN 'htp_delivery_expired' ELSE 'htp_delivery_failed' END
+            WHERE id=?3 AND (scan IS NULL OR delivery_state='pending') RETURNING delivery_state")
+            .bind(seconds)
+            .bind(MAX_SCAN_DELIVERY_ATTEMPTS)
+            .bind(id)
+            .fetch_optional(&self.0)
+            .await?;
+        Ok(delivery.as_deref() == Some("rejected"))
     }
     pub async fn prune(&self) -> Result<()> {
         // Never expire pending deliveries. Keep compact idempotency tombstones indefinitely.
+        // An open scan keeps everything until HTP has its outcome.
         // Evidence rows go with the frontier rows of the same delivered jobs.
-        sqlx::query("DELETE FROM local_page_evidence WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
-        sqlx::query("DELETE FROM local_sitemap_run WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
-        sqlx::query("DELETE FROM local_robots_run WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
-        sqlx::query("DELETE FROM local_evidence_usage WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
-        sqlx::query("DELETE FROM frontier WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND created < unixepoch()-2592000)").execute(&self.0).await?;
-        sqlx::query("UPDATE jobs SET report=NULL WHERE delivery_state='delivered' AND created < unixepoch()-2592000").execute(&self.0).await?;
+        sqlx::query("DELETE FROM local_page_evidence WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND scan IS NOT 'open' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
+        sqlx::query("DELETE FROM local_sitemap_run WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND scan IS NOT 'open' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
+        sqlx::query("DELETE FROM local_robots_run WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND scan IS NOT 'open' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
+        sqlx::query("DELETE FROM local_evidence_usage WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND scan IS NOT 'open' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
+        sqlx::query("DELETE FROM frontier WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND scan IS NOT 'open' AND created < unixepoch()-2592000)").execute(&self.0).await?;
+        sqlx::query("UPDATE jobs SET report=NULL WHERE delivery_state='delivered' AND scan IS NOT 'open' AND created < unixepoch()-2592000").execute(&self.0).await?;
         Ok(())
     }
     pub async fn ping(&self) -> Result<()> {

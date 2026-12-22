@@ -134,8 +134,12 @@ impl Delivery {
                 tracing::warn!(run_id=%id, code, "HTP rejected the report; not retrying");
             }
             Err(_) => {
-                store.retry(&id, attempt).await?;
-                tracing::warn!(run_id=%id,"HTP delivery deferred");
+                if store.retry(&id, attempt).await? {
+                    let code = "htp_delivery_expired";
+                    tracing::warn!(run_id=%id, code, "HTP delivery abandoned");
+                } else {
+                    tracing::warn!(run_id=%id,"HTP delivery deferred");
+                }
             }
         }
         Ok(true)
