@@ -90,7 +90,7 @@ these commands; hosts must detect capabilities first.
 SEOSMITH_DB=/data/seosmith.sqlite
 SEOSMITH_BIND=0.0.0.0:8080
 SEOSMITH_API_TOKEN_FILE=/run/secrets/api-token
-HTP_INGEST_URL=https://htp-api-kerry-hatcher.fly.dev/integrations/seosmith/audits
+HTP_INGEST_URL=https://htp-api.hatchtech.dev/integrations/seosmith/audits
 HTP_INGEST_TOKEN_FILE=/run/secrets/htp-token
 ```
 
