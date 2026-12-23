@@ -144,6 +144,9 @@ spec:
             # /audits route keeps retrying them, so do not fall back to it.
             - name: HTP_INGEST_URL
               value: https://htp-api.hatchtech.dev/integrations/seosmith/policy-audits
+            # Take work from HTP's queue. While this is set, POST /v1/runs answers 409.
+            - name: HTP_SCANS_URL
+              value: https://htp-api.hatchtech.dev/integrations/seosmith/scans
           resources:
             requests:
               cpu: 250m
