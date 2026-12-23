@@ -98,13 +98,14 @@ spec:
           # Both 4a (schema 2) and 4b (schema 4) run this binary; the report
           # contract is chosen by the environment below, not by the image.
           #
-          # Release image built from SEOsmith main 1a0b8708a2453ca78de8602cdc0c2d6637523782
-          # (archive sha256 36c994a9...2772), pinned by the manifest digest that
-          # containerd recorded on import. tests/deploy_thor.rs refuses any
-          # value that is not a full sha256 digest. The v2 image it replaces
-          # (sha256:7073b6d33435d0a393dae26e6a25c34c4d2182f27870ef5372768d585a4822f1)
-          # stays on the node as the 4a rollback candidate.
-          image: localhost/seosmith@sha256:397ec34200c6b01c6acc9684ac9d78e0824b770d97008960dce3390a44a94532
+          # Release image built from SEOsmith main 6aa7edb70db5629a47c4362a254c3b967f3d8287
+          # (archive sha256 11eed627...865e), the first with scans from HTP, pinned
+          # by the manifest digest that containerd recorded on import.
+          # tests/deploy_thor.rs refuses any value that is not a full sha256 digest.
+          # The image it replaces
+          # (sha256:397ec34200c6b01c6acc9684ac9d78e0824b770d97008960dce3390a44a94532)
+          # stays on the node as the rollback candidate.
+          image: localhost/seosmith@sha256:05143ebab6752fe8d8616d65f17b1defdd0d37603ac2d8d646ce1736050f20ad
           imagePullPolicy: Never
           securityContext:
             allowPrivilegeEscalation: false
@@ -124,8 +125,7 @@ spec:
             - name: SEOSMITH_POLICY_WIRE_V1
               value: "true"
             # s14-wire-2 (evidence families, digest manifest). Stated explicitly and
-            # false: the pinned image predates the flag, which is inert until the R6
-            # rollout changes the image and flips this one value. It needs
+            # false until HTP accepts wire-2 reports; then this one value is flipped. It needs
             # SEOSMITH_POLICY_WIRE_V1=true and an advisory policy, and the binary
             # refuses it together with SEOSMITH_EVIDENCE_CONTRACT_V2 (the schema-2
             # evidence gate, unrelated to wire-2). See README "Wire-2".
