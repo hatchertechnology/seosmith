@@ -13,10 +13,12 @@ use std::{
 use tokio::sync::watch;
 
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+struct Log(Arc<Mutex<Vec<(Instant, String)>>>);
 impl std::io::Write for Log {
+    /// Called once for each line.
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        let line = String::from_utf8(bytes.to_vec()).unwrap();
+        self.0.lock().unwrap().push((Instant::now(), line));
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -25,7 +27,13 @@ impl std::io::Write for Log {
 }
 impl Log {
     fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        let lines = self.0.lock().unwrap();
+        lines.iter().map(|(_, line)| line.as_str()).collect()
+    }
+    fn times(&self, words: &str) -> Vec<Instant> {
+        let lines = self.0.lock().unwrap();
+        let with = lines.iter().filter(|(_, line)| line.contains(words));
+        with.map(|(at, _)| *at).collect()
     }
     fn count(&self, words: &str) -> usize {
         self.text().matches(words).count()
@@ -64,12 +72,11 @@ async fn a_lasting_store_error_is_logged_once_by_its_kind() -> Result<()> {
     let (stop, stopped) = watch::channel(false);
     let task = tokio::spawn(run_scans(store.clone(), client, timing, stopped));
     let failed = "scan queue step failed reason=\"store_error\"";
-    log.wait(failed, 1).await;
-    // Some twenty more polls fail.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(log.count(failed), 1, "{}", log.text());
-    // It is not silent for ever either.
+    // It is not silent for ever, but the polls in between, 10 ms apart, are not
+    // logged. Only the lines' own times count, so a late test task is no failure.
     log.wait(failed, 2).await;
+    let times = log.times(failed);
+    assert!(times[1] - times[0] >= timing.max_backoff, "{}", log.text());
 
     // The store works again, so the next failure is a new one.
     rename("ALTER TABLE private_detail RENAME TO jobs").await?;

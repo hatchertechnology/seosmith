@@ -366,6 +366,11 @@ async fn crawl_internal(
         let mut local_response = None;
         if policies[&origin(&u)].allowed(&u) {
             tokio::time::sleep(Duration::from_millis(r.delay_ms)).await;
+            // It may have been cancelled during the delay.
+            if store.cancelled(&id).await? {
+                reason = "cancelled";
+                break;
+            }
             match fetch.get(&u).await {
                 Ok(response) => {
                     if capturing {

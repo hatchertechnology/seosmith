@@ -178,17 +178,13 @@ impl Delivery {
                 store.delivery_rejected(&id, &sha, code).await?;
                 tracing::warn!(run_id=%id, code, "HTP rejected the report; not retrying");
             }
-            Err(error) if error.is::<HtpTooSlow>() => {
-                if store.retry_too_slow(&id, attempt).await? {
-                    let code = "report_upload_timeout";
-                    tracing::warn!(run_id=%id, code, "HTP delivery abandoned");
+            Err(error) => {
+                let abandoned = if error.is::<HtpTooSlow>() {
+                    store.retry_too_slow(&id, attempt).await?
                 } else {
-                    tracing::warn!(run_id=%id,"HTP delivery failed");
-                }
-            }
-            Err(_) => {
-                if store.retry(&id, attempt).await? {
-                    let code = "htp_delivery_expired";
+                    store.retry(&id, attempt).await?
+                };
+                if let Some(code) = abandoned {
                     tracing::warn!(run_id=%id, code, "HTP delivery abandoned");
                 } else {
                     tracing::warn!(run_id=%id,"HTP delivery failed");

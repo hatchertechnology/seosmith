@@ -171,6 +171,57 @@ async fn active_seconds_are_saved_with_each_page() -> Result<()> {
     Ok(())
 }
 
+/// Remembers which pages were asked for.
+struct Recorded(Site, Mutex<Vec<String>>);
+impl Transport for Recorded {
+    async fn get(&self, url: &Url) -> Result<Response> {
+        self.1.lock().unwrap().push(url.path().to_owned());
+        self.0.get(url).await
+    }
+}
+
+#[tokio::test]
+async fn a_job_stopped_during_the_delay_fetches_no_other_page() -> Result<()> {
+    for scan in [true, false] {
+        let (_d, store) = store().await?;
+        let r = CrawlRequest {
+            delay_ms: 2000,
+            ..request(5, 0)
+        };
+        let id = r.request_id.to_string();
+        if scan {
+            store.submit_scan(&r).await?;
+        } else {
+            store.submit(&r).await?;
+        }
+        store.claim().await?.unwrap();
+        let site = Recorded(small_site(), Mutex::default());
+        // The next delay begins as soon as the first page is saved.
+        let stop = async {
+            while store.pages(&id).await?.is_empty() {
+                tokio::time::sleep(ms(5)).await;
+            }
+            tokio::time::sleep(ms(50)).await;
+            if scan {
+                store.stop_scan(&id).await
+            } else {
+                store.cancel(&id).await.map(drop)
+            }
+        };
+        let (report, stopped) = tokio::join!(crawler::crawl_with(&store, &r, &site), stop);
+        stopped?;
+        let report = report?;
+        assert_eq!(
+            (report.outcome.as_str(), report.stop_reason.as_str()),
+            ("cancelled", "cancelled")
+        );
+        assert_eq!(report.pages.len(), 1);
+        let asked = site.1.lock().unwrap().clone();
+        assert!(!asked.iter().any(|p| p == "/a" || p == "/b"), "{asked:?}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn fifth_start_of_an_open_scan_fails_it() -> Result<()> {
     let (_d, store) = store().await?;
@@ -724,8 +775,11 @@ async fn thirtieth_failed_delivery_gives_up_with_htp_delivery_expired() -> Resul
         .bind(&id)
         .execute(&store.0)
         .await?;
-    assert!(!store.retry(&id, 28).await?);
-    assert!(store.retry(&id, 29).await?);
+    assert_eq!(store.retry(&id, 28).await?, None);
+    assert_eq!(
+        store.retry(&id, 29).await?.as_deref(),
+        Some("htp_delivery_expired")
+    );
     Ok(())
 }
 

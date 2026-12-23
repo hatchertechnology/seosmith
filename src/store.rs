@@ -939,29 +939,30 @@ impl Store {
         ensure!(n == 1 || settled, "delivery state or hash mismatch");
         Ok(())
     }
-    /// Schedules another send. Returns true when this failure instead gave up an
-    /// HTP scan's report, as `htp_delivery_expired`.
-    pub async fn retry(&self, id: &str, attempt: i64) -> Result<bool> {
+    /// Schedules another send. When this failure instead gave up an HTP scan's
+    /// report, returns the error code that was saved: `htp_delivery_expired`.
+    pub async fn retry(&self, id: &str, attempt: i64) -> Result<Option<String>> {
         self.send_again(id, attempt, false).await
     }
     /// Like [`Self::retry`], for an answer that HTP was reached but took too long
-    /// over the report. Returns true when this one gave up an HTP scan's report,
-    /// as `report_upload_timeout`.
-    pub async fn retry_too_slow(&self, id: &str, attempt: i64) -> Result<bool> {
+    /// over the report. The code is `report_upload_timeout` when this was the last
+    /// such answer allowed, and `htp_delivery_expired` when it was only the last
+    /// failure allowed.
+    pub async fn retry_too_slow(&self, id: &str, attempt: i64) -> Result<Option<String>> {
         self.send_again(id, attempt, true).await
     }
-    async fn send_again(&self, id: &str, attempt: i64, too_slow: bool) -> Result<bool> {
+    async fn send_again(&self, id: &str, attempt: i64, too_slow: bool) -> Result<Option<String>> {
         let seconds = 30_i64
             .saturating_mul(2_i64.saturating_pow(u32::try_from(attempt.min(7))?))
             .min(3600);
         // The right-hand sides all read the row as it was. A scan that was stopped
         // during the send is left as the stop wrote it.
-        let delivery: Option<String> = sqlx::query_scalar("UPDATE jobs SET attempts=attempts+1,next_attempt=unixepoch()+?1,
+        let saved: Option<(String, String)> = sqlx::query_as("UPDATE jobs SET attempts=attempts+1,next_attempt=unixepoch()+?1,
             slow_answers=slow_answers+CASE WHEN scan IS NOT NULL THEN ?4 ELSE 0 END,
             delivery_state=CASE WHEN scan IS NOT NULL AND (attempts+1>=?2 OR slow_answers+?4>=?5) THEN 'rejected' ELSE delivery_state END,
             error=CASE WHEN scan IS NOT NULL AND slow_answers+?4>=?5 THEN 'report_upload_timeout'
                 WHEN scan IS NOT NULL AND attempts+1>=?2 THEN 'htp_delivery_expired' ELSE 'htp_delivery_failed' END
-            WHERE id=?3 AND (scan IS NULL OR delivery_state='pending') RETURNING delivery_state")
+            WHERE id=?3 AND (scan IS NULL OR delivery_state='pending') RETURNING delivery_state,error")
             .bind(seconds)
             .bind(MAX_SCAN_DELIVERY_ATTEMPTS)
             .bind(id)
@@ -969,7 +970,7 @@ impl Store {
             .bind(MAX_SCAN_SLOW_ANSWERS)
             .fetch_optional(&self.0)
             .await?;
-        Ok(delivery.as_deref() == Some("rejected"))
+        Ok(saved.and_then(|(delivery, code)| (delivery == "rejected").then_some(code)))
     }
     pub async fn prune(&self) -> Result<()> {
         // Never expire pending deliveries. Keep compact idempotency tombstones indefinitely.

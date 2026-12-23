@@ -689,7 +689,8 @@ impl std::fmt::Display for CrawlHung {
 impl std::error::Error for CrawlHung {}
 
 /// Waits for a claimed job's crawl, for at most `limit`. `None` is a clean stop:
-/// the job is back in the queue and the worker must end.
+/// the job is back in the queue and the worker must end. An open scan then keeps
+/// its working time since the last saved page, which the dropped crawl cannot save.
 async fn run_crawl<T>(
     store: &Store,
     id: &str,
@@ -697,6 +698,11 @@ async fn run_crawl<T>(
     limit: Option<Duration>,
     crawl: impl std::future::Future<Output = Result<T>>,
 ) -> Result<Option<Result<T>>> {
+    let prior = match store.active_seconds(id).await {
+        Ok(prior) => prior,
+        Err(error) => return Ok(Some(Err(error))),
+    };
+    let started = std::time::Instant::now();
     let bounded = async {
         match limit {
             Some(limit) => tokio::time::timeout(limit, crawl)
@@ -708,6 +714,10 @@ async fn run_crawl<T>(
     tokio::select! {
         result = bounded => Ok(Some(result)),
         _ = stopped.changed() => {
+            if store.is_open_scan(id).await? {
+                let active = prior + started.elapsed().as_secs();
+                store.set_active_seconds(id, active).await?;
+            }
             store.release(id).await?;
             Ok(None)
         }
@@ -1014,6 +1024,32 @@ mod tests {
             .fetch_one(&store.0)
             .await?;
         assert_eq!((state.as_str(), starts), ("queued", 0));
+        Ok(())
+    }
+
+    /// The last page can be long ago: the crawl saves its time only with a page.
+    #[tokio::test]
+    async fn a_clean_stop_saves_the_working_time_of_an_open_scan() -> Result<()> {
+        for (scan, least) in [(Some("open"), 31), (None, 30)] {
+            let (_dir, store, request) = claimed_scan(scan).await?;
+            let id = request.request_id.to_string();
+            store.set_active_seconds(&id, 30).await?;
+            let (stop, mut stopped) = watch::channel(false);
+            let stopping = async {
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                stop.send(true)
+            };
+            let (result, sent) = tokio::join!(
+                run_crawl::<()>(&store, &id, &mut stopped, None, std::future::pending()),
+                stopping
+            );
+            sent?;
+            assert!(result?.is_none());
+            let saved = store.active_seconds(&id).await?;
+            assert!(saved >= least, "saved {saved}");
+            // Jobs that are not from HTP keep what the last page saved.
+            assert!(scan.is_some() || saved == 30, "saved {saved}");
+        }
         Ok(())
     }
 
