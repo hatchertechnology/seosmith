@@ -14,11 +14,11 @@ Three flags decide what the sender emits. Runbooks spell all three in full, beca
 |---|---|---|
 | `SEOSMITH_EVIDENCE_CONTRACT_V2` | the older **schema-2** evidence gate (4a). It has nothing to do with wire-2, despite the `_V2` in its name. | `"false"` |
 | `SEOSMITH_POLICY_WIRE_V1` | emit schema-4 `s14-wire-1` reports with S01 evidence v1 (4b). | `"true"` |
-| `SEOSMITH_POLICY_WIRE_V2` | emit schema-4 `s14-wire-2` reports: `evidence_families`, digest manifest rows, S01 limits 1,024/1,024. See `docs/contracts/s14-wire-2.md`. | `"false"` |
+| `SEOSMITH_POLICY_WIRE_V2` | emit schema-4 `s14-wire-2` reports: `evidence_families`, digest manifest rows, S01 limits 1,024/1,024. See `docs/contracts/s14-wire-2.md`. | `"true"` |
 
 `SEOSMITH_POLICY_WIRE_V2=true` requires `SEOSMITH_POLICY_WIRE_V1=true` and an advisory policy, and the binary refuses it together with `SEOSMITH_EVIDENCE_CONTRACT_V2=true` and on the local `crawl` subcommand. `tests/deploy_thor.rs` pins the three values and that combination rule in the committed manifest.
 
-`SEOSMITH_POLICY_WIRE_V2` is stated explicitly as `"false"`. The image pinned in `resources.yaml` (`05143eba...`) reads it, so the wire-2 rollout only flips the one value. The receiver must accept wire-2 first: a report sent to an older receiver is rejected terminally (`delivery_rejected`) and never stored.
+`SEOSMITH_POLICY_WIRE_V2` is stated explicitly as `"true"`. The receiver must accept wire-2 first: a report sent to an older receiver is rejected terminally (`delivery_rejected`) and never stored.
 
 Rolling back wire-2 is the one-word flip `SEOSMITH_POLICY_WIRE_V2` back to `"false"`: `SEOSMITH_POLICY_WIRE_V1` stays `"true"`, so, unlike rule 5 of the 4b rollback, the binary still starts and the next job is `s14-wire-1`. Wait until the queue is empty and no wire-2 job is pending before the receiver's wire-2 validator revision is disabled. Pinning the Argo revision back to the old image is safe only while no wire-2 rows exist, or after a purge: the old image cannot describe the new job error codes (`report_byte_limit`, `policy_manifest_limit`, ...).
 
