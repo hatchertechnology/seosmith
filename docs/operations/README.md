@@ -74,6 +74,9 @@ retains public-IP/DNS pinning, robots, redirect, response and extraction limits.
 | Per-origin delay | 1,000–60,000 ms |
 | Retained/exported report | at most 16 MiB |
 
+A resumed `serve` job counts only the time it has crawled (saved after each page)
+against its crawl duration; time while the worker is stopped does not count.
+
 ```sh
 /opt/seosmith --database /private/audit-uuid/run.sqlite operations start --request /private/request.json
 ```
@@ -134,6 +137,7 @@ Checkpoints remain, but these failures may have no final report.
 | `generation_invariant` | Any other generation check, including an unclassified generation error. |
 | `store_error` | Persisting the finished report failed. |
 | `adapter_deadline_exceeded` | The operations adapter ran out of time. |
+| `too_many_attempts` | An HTP scan was started four times without finishing or stopping cleanly, so it is not started again. |
 
 The worker logs the code, and for generation failures a fixed detail, never the
 error chain, a request body or a token. Codes are only ever added; the stored text

@@ -320,11 +320,12 @@ mod serve {
         let store = setup(dir.path(), 0).await?;
         let broken = request("https://small.example/", 0x300, 5, 0)?;
         let small = request("https://small.example/", 0x400, 5, 0)?;
-        // A duration that cannot become an i64 makes the crawl future return Err.
-        submit(&store, &broken, |v| {
-            v["max_duration_seconds"] = u64::MAX.into();
-        })
-        .await?;
+        // An unreadable checkpoint makes the crawl future return Err.
+        submit(&store, &broken, |_| {}).await?;
+        sqlx::query("UPDATE frontier SET page='not json' WHERE job_id=?")
+            .bind(broken.request_id.to_string())
+            .execute(&store.0)
+            .await?;
         submit(&store, &small, |_| {}).await?;
         drop(store);
         let ids = [broken.request_id.to_string(), small.request_id.to_string()];

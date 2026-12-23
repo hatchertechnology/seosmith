@@ -276,9 +276,9 @@ async fn crawl_internal(
         store.require_local_running(r).await?;
     }
     let started_at = store.started(&id).await?;
+    // The duration limits working time, over all runs of a resumed job.
+    let prior = store.active_seconds(&id).await?;
     let started = Instant::now();
-    let deadline = chrono::DateTime::parse_from_rfc3339(&started_at)?.timestamp()
-        + i64::try_from(r.max_duration_seconds)?;
     let mut policies = HashMap::new();
     let mut sitemap_capture = capturing.then(|| crate::sitemap_evidence::LocalRun::new(&[]));
     if let Some(run) = &sitemap_capture {
@@ -334,9 +334,7 @@ async fn crawl_internal(
             reason = "cancelled";
             break;
         }
-        if chrono::Utc::now().timestamp() >= deadline
-            || started.elapsed().as_secs() >= r.max_duration_seconds
-        {
+        if prior + started.elapsed().as_secs() >= r.max_duration_seconds {
             reason = "time_limit";
             break;
         }
@@ -368,6 +366,11 @@ async fn crawl_internal(
         let mut local_response = None;
         if policies[&origin(&u)].allowed(&u) {
             tokio::time::sleep(Duration::from_millis(r.delay_ms)).await;
+            // It may have been cancelled during the delay.
+            if store.cancelled(&id).await? {
+                reason = "cancelled";
+                break;
+            }
             match fetch.get(&u).await {
                 Ok(response) => {
                     if capturing {
@@ -482,6 +485,9 @@ async fn crawl_internal(
         } else {
             store.save_page(&id, &page).await?;
         }
+        store
+            .set_active_seconds(&id, prior + started.elapsed().as_secs())
+            .await?;
         if is_resource {
             resources += 1;
         } else {

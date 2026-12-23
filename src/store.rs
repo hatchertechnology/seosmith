@@ -7,10 +7,43 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use std::{path::Path, time::Duration};
+use uuid::Uuid;
 type FrontierCheckpoint = (Option<String>, Option<String>, i64, bool, bool);
 
 #[derive(Clone)]
 pub struct Store(pub SqlitePool);
+
+/// An HTP scan's report is given up at this many failed deliveries: about 24
+/// hours of trying, since the back-off grows to one hour.
+pub const MAX_SCAN_DELIVERY_ATTEMPTS: i64 = 30;
+
+/// An HTP scan's report is given up at this many answers that HTP was reached
+/// but took too long over it: after about 8 minutes, so a report that can never
+/// be accepted in time does not hold the queue for a day.
+pub const MAX_SCAN_SLOW_ANSWERS: i64 = 5;
+
+/// `$head`, the jobs whose details have expired, `$tail`. A delivered job expires
+/// 30 days after it was made. A scan expires 30 days after it was closed, however
+/// it ended; an open one never does.
+macro_rules! expired {
+    ($head:literal, $tail:literal) => {
+        concat!(
+            $head,
+            "((scan IS NULL AND delivery_state='delivered' AND created < unixepoch()-2592000)
+            OR (scan='closed' AND coalesce(closed_at,created) < unixepoch()-2592000))",
+            $tail
+        )
+    };
+}
+
+/// Where an open HTP scan stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanProgress {
+    Working,
+    Delivered,
+    /// The fixed error code to report to HTP.
+    Failed(String),
+}
 
 #[derive(Debug)]
 pub struct ReportTooLarge;
@@ -20,6 +53,16 @@ impl std::fmt::Display for ReportTooLarge {
     }
 }
 impl std::error::Error for ReportTooLarge {}
+
+/// The request id already names a job with another request or execution mode.
+#[derive(Debug)]
+pub struct RequestConflict(&'static str);
+impl std::fmt::Display for RequestConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for RequestConflict {}
 #[derive(serde::Serialize)]
 pub struct JobView {
     pub request_id: String,
@@ -136,6 +179,30 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
+        // `scan`: NULL is not from HTP, else `open` or `closed`.
+        for (name, sql) in [
+            (
+                "active_seconds",
+                "ALTER TABLE jobs ADD COLUMN active_seconds INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "starts",
+                "ALTER TABLE jobs ADD COLUMN starts INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("scan", "ALTER TABLE jobs ADD COLUMN scan TEXT"),
+            (
+                "slow_answers",
+                "ALTER TABLE jobs ADD COLUMN slow_answers INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("closed_at", "ALTER TABLE jobs ADD COLUMN closed_at INTEGER"),
+        ] {
+            if !job_columns
+                .iter()
+                .any(|r| r.get::<String, _>("name") == name)
+            {
+                sqlx::query(sql).execute(&mut *tx).await?;
+            }
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -155,12 +222,19 @@ impl Store {
         Ok(())
     }
     pub async fn submit(&self, r: &CrawlRequest) -> Result<bool> {
-        self.submit_mode(r, false).await
+        self.submit_mode(r, false, false).await
     }
     pub async fn submit_local(&self, r: &CrawlRequest) -> Result<bool> {
-        self.submit_mode(r, true).await
+        self.submit_mode(r, true, false).await
     }
-    async fn submit_mode(&self, r: &CrawlRequest, local: bool) -> Result<bool> {
+    /// Saves a scan that HTP handed out and marks it open. A job that already
+    /// has this id and request is not crawled again: its outcome is kept, and a
+    /// delivered report is queued to be sent once more.
+    pub async fn submit_scan(&self, r: &CrawlRequest) -> Result<()> {
+        self.submit_mode(r, false, true).await?;
+        Ok(())
+    }
+    async fn submit_mode(&self, r: &CrawlRequest, local: bool, scan: bool) -> Result<bool> {
         r.validate()?;
         let id = r.request_id.to_string();
         let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
@@ -182,7 +256,7 @@ impl Store {
         {
             ensure!(
                 serde_json::from_str::<CrawlRequest>(&old)? == *r,
-                "request_id conflict"
+                RequestConflict("request_id conflict")
             );
             ensure!(
                 !local
@@ -190,17 +264,34 @@ impl Store {
                         || (old_mode.is_none()
                             && (old_report.is_some()
                                 || (old_delivery == "delivered" && old_hash.is_some())))),
-                "request_id belongs to another or unknown execution mode; use a new request ID"
+                RequestConflict(
+                    "request_id belongs to another or unknown execution mode; use a new request ID"
+                )
             );
+            if scan {
+                // The right-hand sides all read the row as it was.
+                sqlx::query("UPDATE jobs SET scan='open',
+                    delivery_state=CASE WHEN delivery_state!='delivered' THEN delivery_state WHEN report IS NULL THEN 'rejected' ELSE 'pending' END,
+                    error=CASE WHEN delivery_state='delivered' AND report IS NULL THEN 'report_unavailable' ELSE error END,
+                    attempts=CASE WHEN delivery_state='delivered' THEN 0 ELSE attempts END,
+                    slow_answers=CASE WHEN delivery_state='delivered' THEN 0 ELSE slow_answers END,
+                    next_attempt=CASE WHEN delivery_state='delivered' THEN 0 ELSE next_attempt END
+                    WHERE id=?")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+            }
             return Ok(false);
         }
         let n:i64=sqlx::query_scalar("SELECT count(*) FROM jobs WHERE state IN ('queued','running','local_queued','local_running') OR (report IS NOT NULL AND delivery_state NOT IN ('delivered','rejected'))").fetch_one(&mut *tx).await?;
         ensure!(n < 100, "queue full");
-        sqlx::query("INSERT INTO jobs(id,request,state,execution_mode) VALUES(?,?,?,?)")
+        sqlx::query("INSERT INTO jobs(id,request,state,execution_mode,scan) VALUES(?,?,?,?,?)")
             .bind(&id)
             .bind(serde_json::to_string(r)?)
             .bind(if local { "local_queued" } else { "queued" })
             .bind(if local { "local" } else { "standard" })
+            .bind(scan.then_some("open"))
             .execute(&mut *tx)
             .await?;
         sqlx::query("INSERT INTO frontier(job_id,url,depth,in_sitemap) VALUES(?,?,0,0)")
@@ -214,8 +305,15 @@ impl Store {
     /// Claims the oldest queued standard job. `mode` is written only when the job is
     /// claimed for the first time (`started_at IS NULL`); a recovered job keeps the
     /// mode it was first claimed with, so its evidence rows are never mixed.
+    ///
+    /// Every claim counts as a start until [`Self::release`] takes it back. An
+    /// open scan is failed instead of claimed for a fifth start.
     pub async fn claim_with(&self, mode: CaptureMode) -> Result<Option<CrawlRequest>> {
-        let value:Option<String>=sqlx::query_scalar("UPDATE jobs SET state='running', capture_mode=CASE WHEN started_at IS NULL THEN ? ELSE capture_mode END, started_at=coalesce(started_at,strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=(SELECT id FROM jobs WHERE state='queued' AND execution_mode='standard' ORDER BY created,id LIMIT 1) RETURNING request")
+        sqlx::query("UPDATE jobs SET state='failed',error=? WHERE state='queued' AND execution_mode='standard' AND scan='open' AND starts>=4")
+            .bind(JobErrorCode::TooManyAttempts.as_str())
+            .execute(&self.0)
+            .await?;
+        let value:Option<String>=sqlx::query_scalar("UPDATE jobs SET state='running', starts=starts+1, capture_mode=CASE WHEN started_at IS NULL THEN ? ELSE capture_mode END, started_at=coalesce(started_at,strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=(SELECT id FROM jobs WHERE state='queued' AND execution_mode='standard' ORDER BY created,id LIMIT 1) RETURNING request")
             .bind(mode.as_str())
             .fetch_optional(&self.0)
             .await?;
@@ -238,6 +336,99 @@ impl Store {
     }
     pub async fn claim(&self) -> Result<Option<CrawlRequest>> {
         self.claim_with(CaptureMode::None).await
+    }
+    /// Returns a running job to the queue after a clean stop, without counting
+    /// the start.
+    pub async fn release(&self, id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE jobs SET state='queued',starts=max(starts-1,0) WHERE id=? AND state='running'",
+        )
+        .bind(id)
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+    /// Whether the job is an HTP scan that is still open.
+    pub async fn is_open_scan(&self, id: &str) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT coalesce(scan='open',0) FROM jobs WHERE id=?")
+                .bind(id)
+                .fetch_one(&self.0)
+                .await?,
+        )
+    }
+    /// The scan HTP is waiting for, if any.
+    pub async fn open_scan(&self) -> Result<Option<(Uuid, ScanProgress)>> {
+        let row = sqlx::query("SELECT id,state,delivery_state,error,report IS NOT NULL AS saved FROM jobs WHERE scan='open' ORDER BY created,id LIMIT 1")
+            .fetch_optional(&self.0)
+            .await?;
+        row.map(|r| {
+            let state: String = r.try_get("state")?;
+            let delivery: String = r.try_get("delivery_state")?;
+            let error: Option<String> = r.try_get("error")?;
+            let failed = || {
+                let code =
+                    error.unwrap_or_else(|| JobErrorCode::CrawlInternalError.as_str().into());
+                ScanProgress::Failed(code)
+            };
+            let progress = match delivery.as_str() {
+                "delivered" => ScanProgress::Delivered,
+                "rejected" => failed(),
+                _ if state == "cancelled" => ScanProgress::Failed("stopped_by_operator".into()),
+                _ if state == "failed" && !r.try_get::<bool, _>("saved")? => failed(),
+                _ => ScanProgress::Working,
+            };
+            Ok((r.try_get::<String, _>("id")?.parse()?, progress))
+        })
+        .transpose()
+    }
+    /// HTP has the scan's outcome. Only for a scan that is
+    /// [`ScanProgress::Delivered`] or [`ScanProgress::Failed`].
+    pub async fn close_scan(&self, id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE jobs SET scan='closed',closed_at=unixepoch() WHERE id=? AND scan IS NOT NULL",
+        )
+        .bind(id)
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+    /// HTP no longer wants the scan: cancels its crawl and withholds an unsent
+    /// report for good. One statement, so no send or crawl sees half of it.
+    pub async fn stop_scan(&self, id: &str) -> Result<()> {
+        sqlx::query("UPDATE jobs SET scan='closed',closed_at=unixepoch(),
+            state=CASE WHEN state IN ('queued','running') THEN 'cancelled' ELSE state END,
+            delivery_state=CASE WHEN report IS NOT NULL AND delivery_state='pending' THEN 'rejected' ELSE delivery_state END,
+            error=CASE WHEN report IS NOT NULL AND delivery_state='pending' THEN 'stopped_by_operator' ELSE error END
+            WHERE id=? AND scan IS NOT NULL")
+            .bind(id)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+    /// True when there is nothing to finish before asking HTP for another scan:
+    /// no queued or running job, no unsent report and no open scan. A closed
+    /// scan's report is never sent, so it does not count.
+    pub async fn idle(&self) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM jobs WHERE state IN ('queued','running','local_queued','local_running') OR scan='open' OR (scan IS NULL AND report IS NOT NULL AND delivery_state NOT IN ('delivered','rejected')))")
+            .fetch_one(&self.0)
+            .await?)
+    }
+    /// Crawl time used by this job so far; time offline is not counted.
+    pub async fn active_seconds(&self, id: &str) -> Result<u64> {
+        let seconds: i64 = sqlx::query_scalar("SELECT active_seconds FROM jobs WHERE id=?")
+            .bind(id)
+            .fetch_one(&self.0)
+            .await?;
+        Ok(u64::try_from(seconds)?)
+    }
+    pub async fn set_active_seconds(&self, id: &str, seconds: u64) -> Result<()> {
+        sqlx::query("UPDATE jobs SET active_seconds=? WHERE id=?")
+            .bind(i64::try_from(seconds)?)
+            .bind(id)
+            .execute(&self.0)
+            .await?;
+        Ok(())
     }
     pub async fn claim_local(&self, id: &str) -> Result<Option<CrawlRequest>> {
         let value: Option<String> = sqlx::query_scalar("UPDATE jobs SET state='local_running', started_at=coalesce(started_at,strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=? AND state='local_queued' AND execution_mode='local' RETURNING request")
@@ -696,10 +887,11 @@ impl Store {
     pub async fn pending(&self) -> Result<Option<(String, String, String, i64)>> {
         // Pick the id first: the ORDER BY sorter then carries only the key, never the
         // multi-megabyte report, so it cannot outgrow its memory budget and spill.
-        let Some(id): Option<String> = sqlx::query_scalar("SELECT id FROM jobs WHERE report IS NOT NULL AND (execution_mode='standard' OR execution_mode IS NULL) AND delivery_state='pending' AND next_attempt<=unixepoch() ORDER BY created,id LIMIT 1").fetch_optional(&self.0).await? else {
+        // A scan that is closed or cancelled is never sent.
+        let Some(id): Option<String> = sqlx::query_scalar("SELECT id FROM jobs WHERE report IS NOT NULL AND (execution_mode='standard' OR execution_mode IS NULL) AND delivery_state='pending' AND next_attempt<=unixepoch() AND (scan IS NULL OR (scan='open' AND state!='cancelled')) ORDER BY created,id LIMIT 1").fetch_optional(&self.0).await? else {
             return Ok(None);
         };
-        let row = sqlx::query("SELECT id,report,report_hash,attempts FROM jobs WHERE id=? AND report IS NOT NULL AND delivery_state='pending'")
+        let row = sqlx::query("SELECT id,report,report_hash,attempts FROM jobs WHERE id=? AND report IS NOT NULL AND delivery_state='pending' AND (scan IS NULL OR (scan='open' AND state!='cancelled'))")
             .bind(&id)
             .fetch_optional(&self.0)
             .await?;
@@ -737,25 +929,78 @@ impl Store {
             .execute(&self.0)
             .await?
             .rows_affected();
-        ensure!(n == 1, "delivery state or hash mismatch");
+        // A scan stopped while its report was in flight is already settled.
+        let settled = n == 0
+            && sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=? AND report_hash=? AND scan IS NOT NULL AND delivery_state='rejected')")
+                .bind(id)
+                .bind(sha)
+                .fetch_one(&self.0)
+                .await?;
+        ensure!(n == 1 || settled, "delivery state or hash mismatch");
         Ok(())
     }
-    pub async fn retry(&self, id: &str, attempt: i64) -> Result<()> {
+    /// Schedules another send. When this failure instead gave up an HTP scan's
+    /// report, returns the error code that was saved: `htp_delivery_expired`.
+    pub async fn retry(&self, id: &str, attempt: i64) -> Result<Option<String>> {
+        self.send_again(id, attempt, false).await
+    }
+    /// Like [`Self::retry`], for an answer that HTP was reached but took too long
+    /// over the report. The code is `report_upload_timeout` when this was the last
+    /// such answer allowed, and `htp_delivery_expired` when it was only the last
+    /// failure allowed.
+    pub async fn retry_too_slow(&self, id: &str, attempt: i64) -> Result<Option<String>> {
+        self.send_again(id, attempt, true).await
+    }
+    async fn send_again(&self, id: &str, attempt: i64, too_slow: bool) -> Result<Option<String>> {
         let seconds = 30_i64
             .saturating_mul(2_i64.saturating_pow(u32::try_from(attempt.min(7))?))
             .min(3600);
-        sqlx::query("UPDATE jobs SET attempts=attempts+1,next_attempt=unixepoch()+?,error='htp_delivery_failed' WHERE id=?").bind(seconds).bind(id).execute(&self.0).await?;
-        Ok(())
+        // The right-hand sides all read the row as it was. A scan that was stopped
+        // during the send is left as the stop wrote it.
+        let saved: Option<(String, String)> = sqlx::query_as("UPDATE jobs SET attempts=attempts+1,next_attempt=unixepoch()+?1,
+            slow_answers=slow_answers+CASE WHEN scan IS NOT NULL THEN ?4 ELSE 0 END,
+            delivery_state=CASE WHEN scan IS NOT NULL AND (attempts+1>=?2 OR slow_answers+?4>=?5) THEN 'rejected' ELSE delivery_state END,
+            error=CASE WHEN scan IS NOT NULL AND slow_answers+?4>=?5 THEN 'report_upload_timeout'
+                WHEN scan IS NOT NULL AND attempts+1>=?2 THEN 'htp_delivery_expired' ELSE 'htp_delivery_failed' END
+            WHERE id=?3 AND (scan IS NULL OR delivery_state='pending') RETURNING delivery_state,error")
+            .bind(seconds)
+            .bind(MAX_SCAN_DELIVERY_ATTEMPTS)
+            .bind(id)
+            .bind(i64::from(too_slow))
+            .bind(MAX_SCAN_SLOW_ANSWERS)
+            .fetch_optional(&self.0)
+            .await?;
+        Ok(saved.and_then(|(delivery, code)| (delivery == "rejected").then_some(code)))
     }
     pub async fn prune(&self) -> Result<()> {
         // Never expire pending deliveries. Keep compact idempotency tombstones indefinitely.
-        // Evidence rows go with the frontier rows of the same delivered jobs.
-        sqlx::query("DELETE FROM local_page_evidence WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
-        sqlx::query("DELETE FROM local_sitemap_run WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
-        sqlx::query("DELETE FROM local_robots_run WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
-        sqlx::query("DELETE FROM local_evidence_usage WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
-        sqlx::query("DELETE FROM frontier WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND created < unixepoch()-2592000)").execute(&self.0).await?;
-        sqlx::query("UPDATE jobs SET report=NULL WHERE delivery_state='delivered' AND created < unixepoch()-2592000").execute(&self.0).await?;
+        // An open scan keeps everything until HTP has its outcome.
+        // Evidence rows go with the frontier rows of the same jobs.
+        for sql in [
+            expired!(
+                "DELETE FROM local_page_evidence WHERE job_id IN (SELECT id FROM jobs WHERE execution_mode='standard' AND ",
+                ")"
+            ),
+            expired!(
+                "DELETE FROM local_sitemap_run WHERE job_id IN (SELECT id FROM jobs WHERE execution_mode='standard' AND ",
+                ")"
+            ),
+            expired!(
+                "DELETE FROM local_robots_run WHERE job_id IN (SELECT id FROM jobs WHERE execution_mode='standard' AND ",
+                ")"
+            ),
+            expired!(
+                "DELETE FROM local_evidence_usage WHERE job_id IN (SELECT id FROM jobs WHERE execution_mode='standard' AND ",
+                ")"
+            ),
+            expired!(
+                "DELETE FROM frontier WHERE job_id IN (SELECT id FROM jobs WHERE ",
+                ")"
+            ),
+            expired!("UPDATE jobs SET report=NULL WHERE ", ""),
+        ] {
+            sqlx::query(sql).execute(&self.0).await?;
+        }
         Ok(())
     }
     pub async fn ping(&self) -> Result<()> {

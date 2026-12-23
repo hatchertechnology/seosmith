@@ -168,6 +168,7 @@ async fn api_requires_auth_and_rejects_unsupported_or_unsafe_options() {
     let app = api::router(App {
         store,
         token: "a".repeat(32),
+        scans_enabled: false,
     });
     assert_eq!(
         app.clone()
@@ -195,6 +196,39 @@ async fn api_requires_auth_and_rejects_unsupported_or_unsafe_options() {
         app.oneshot(req).await.unwrap().status(),
         StatusCode::BAD_REQUEST
     );
+}
+#[tokio::test]
+async fn submit_answers_409_only_while_scans_are_enabled() {
+    for scans_enabled in [true, false] {
+        let (_dir, store) = db().await;
+        let app = api::router(App {
+            store: store.clone(),
+            token: "a".repeat(32),
+            scans_enabled,
+        });
+        let r = request();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/runs")
+            .header("authorization", format!("Bearer {}", "a".repeat(32)))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&r).unwrap()))
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let saved = store.view(&r.request_id.to_string()).await.unwrap();
+        if scans_enabled {
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(&body[..], br#"{"error":"queue_owned_by_htp"}"#);
+            assert!(saved.is_none());
+        } else {
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert!(saved.is_some());
+        }
+    }
 }
 struct Fixture {
     calls: Arc<Mutex<Vec<String>>>,

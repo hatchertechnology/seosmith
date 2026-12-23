@@ -26,6 +26,17 @@ Rolling back wire-2 is the one-word flip `SEOSMITH_POLICY_WIRE_V2` back to `"fal
 
 The pod keeps `readOnlyRootFilesystem: true`. A `tmp` `emptyDir` (`sizeLimit: 128Mi`) is mounted at `/tmp` because SQLite spills a sorted result to a temporary file once a row passes about 1.77 MB; with no writable temp directory `Store::pending` failed with `SQLITE_IOERR_GETTEMPPATH` (extended code 6410) and the whole delivery queue wedged behind one large report. Do not remove the volume or the mount; `tests/deploy_thor.rs` fails if either is missing. (The binary also sets `temp_store=MEMORY` and selects the pending row's id before its report, as `tests/pending_spill.rs` pins, so the mount is the second safeguard; an image that predates that fix still needs it.)
 
+## Scans from HTP (`HTP_SCANS_URL`)
+
+`HTP_SCANS_URL` is not in `resources.yaml`; the rollout adds it. With it, the sender takes its work from HTP's queue for every website, using the same `HTP_INGEST_TOKEN` secret, which HTP must have registered as a worker. The route is outbound HTTPS to the same host as delivery, so the network policy does not change.
+
+- **First, an image with scan support:** the image pinned in `resources.yaml` was built before scans and ignores the variable. Build one from a revision that has `HTP_SCANS_URL` and roll it out as step 4a does (items 1 to 5): import it, rehearse, pin its digest in `resources.yaml`, run `cargo test --test deploy_thor`, sync, and verify the running image ID.
+- **Turn on:** confirm that the queue is empty (the query in step 4a) and take the state archive ("Recovery and rollback"). Add `HTP_SCANS_URL`, ending `/integrations/seosmith/scans`, to the sender's environment beside `HTP_INGEST_URL`, and sync the reviewed revision. The log says `taking scans from HTP`.
+- **Turn off:** remove the variable and sync. `POST /v1/runs` then takes jobs again, but an HTP that has the scan queue refuses their reports with a final 409, because none of its scans is running for them. To stop scans at once without a deployment, disable the worker's row in HTP: the worker gets no more work and a running scan is told to stop.
+- **409 from `POST /v1/runs`** (`queue_owned_by_htp`) means the variable is set: HTP owns the queue, so request the scan in HTP. The status, report and cancel routes still work.
+
+A scan that is open when the variable is removed still finishes its crawl and its report is still delivered. If it does not end that way (the crawl failed, or HTP was not reached), HTP shows it as paused; when the variable is back, the sender carries on with it before it asks for another.
+
 ## Recovery and rollback
 
 Before the first crawl and before changes: stop submissions; stop the only sender using a controlled manual GitOps action; ensure termination and no SQLite writer; archive the entire state directory including SQLite, WAL, SHM and report files, encrypt to independently recoverable age recipients, and copy to an off-host retained destination. Verify archive integrity and decrypt/restore into an isolated directory with no credentials or outbound delivery, then open SQLite and run `PRAGMA integrity_check`. Record artifact hashes, off-host location and result without tokens. Retain deployment source, exact image archive, SOPS-encrypted secret and keys separately. Snapshot on the same pool alone is not an off-host backup. Repeat after a crawl and on a documented schedule; restore testing of an empty initial database alone does not prove recovery of a report-bearing database.

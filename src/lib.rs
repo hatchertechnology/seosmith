@@ -9,6 +9,7 @@ pub mod integrity_evidence;
 pub mod model;
 pub mod parse;
 pub mod robots_evidence;
+pub mod scans;
 pub mod sitemap_evidence;
 pub mod store;
 

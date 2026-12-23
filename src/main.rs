@@ -11,6 +11,7 @@ use seosmith::{
     fetch::service_url,
     generation_error::{GenerationError, JobErrorCode},
     model::CrawlRequest,
+    scans::{ScanClient, ScanTiming, run_scans},
     store::Store,
 };
 use std::{
@@ -120,6 +121,14 @@ fn secret(name: &str) -> Result<String> {
     let value = value.trim().to_owned();
     ensure!(value.len() >= 32, "{name} must have at least 32 characters");
     Ok(value)
+}
+/// The client for HTP's scan queue; `None` unless `HTP_SCANS_URL` is set.
+fn scan_client() -> Result<Option<ScanClient>> {
+    let Ok(value) = std::env::var("HTP_SCANS_URL") else {
+        return Ok(None);
+    };
+    let base = service_url(&value, loopback_http_allowed(&value)).context("HTP_SCANS_URL")?;
+    ScanClient::new(base, secret("HTP_INGEST_TOKEN")?).map(Some)
 }
 async fn shutdown() {
     #[cfg(unix)]
@@ -429,9 +438,11 @@ async fn main() -> Result<()> {
             }
         }
         Command::Serve { bind } => {
+            let scan_client = scan_client()?;
             let app = App {
                 store: store.clone(),
                 token: secret("SEOSMITH_API_TOKEN")?,
+                scans_enabled: scan_client.is_some(),
             };
             let ingest = std::env::var("HTP_INGEST_URL").context("HTP_INGEST_URL is required")?;
             let endpoint = service_url(&ingest, loopback_http_allowed(&ingest))?;
@@ -472,6 +483,11 @@ async fn main() -> Result<()> {
                     tokio::select! {()=tokio::time::sleep(Duration::from_secs(5))=>{},_=push_stop.changed()=>break}
                 }
             });
+            let scans = scan_client.map(|client| {
+                tracing::info!("taking scans from HTP");
+                let timing = ScanTiming::default();
+                tokio::spawn(run_scans(store.clone(), client, timing, stop.subscribe()))
+            });
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!(%bind,"Seosmith ready");
             let mut service_stop = stop.subscribe();
@@ -484,6 +500,9 @@ async fn main() -> Result<()> {
                 .await?;
             worker.await??;
             push.await?;
+            if let Some(scans) = scans {
+                scans.await?;
+            }
         }
     }
     Ok(())
@@ -558,6 +577,9 @@ struct JobModes {
 /// cause in the chain, never its message (which can carry a URL or stored content).
 fn crawl_failure_reason(error: &anyhow::Error) -> &'static str {
     for cause in error.chain() {
+        if cause.is::<CrawlHung>() {
+            return "crawl_hung";
+        }
         if cause.is::<reqwest::Error>() {
             return "http_client_error";
         }
@@ -594,9 +616,16 @@ async fn process_jobs(
                 tracing::error!(run_id=%id, code=JobErrorCode::StoreError.as_str(), "capture mode unavailable");
                 continue;
             };
-            let result = tokio::select! {
-                result = crawl_job(&store, &request, stored) => result,
-                _ = stopped.changed() => return Ok(()),
+            // Read once, at the claim: a job that HTP's queue adopts as a scan
+            // while it is already running has no hang limit.
+            let Ok(limit) = crawl_limit(&store, &request).await else {
+                fail_logged(&store, &id, JobErrorCode::StoreError).await;
+                tracing::error!(run_id=%id, code=JobErrorCode::StoreError.as_str(), "scan state unavailable");
+                continue;
+            };
+            let crawl = crawl_job(&store, &request, stored);
+            let Some(result) = run_crawl(&store, &id, stopped, limit, crawl).await? else {
+                return Ok(());
             };
             match result {
                 Ok(mut report) => {
@@ -629,6 +658,68 @@ async fn process_jobs(
                 () = tokio::time::sleep(Duration::from_secs(2)) => {},
                 _ = stopped.changed() => return Ok(()),
             }
+        }
+    }
+}
+
+/// How long past its remaining working time an open scan's crawl may run before
+/// it counts as hung. A hung crawl would block every site's scans.
+const HUNG_SCAN_GRACE: Duration = Duration::from_mins(10);
+
+/// The longest the crawl of this job may take; `None` for jobs that are not
+/// open HTP scans.
+async fn crawl_limit(store: &Store, request: &CrawlRequest) -> Result<Option<Duration>> {
+    let id = request.request_id.to_string();
+    if !store.is_open_scan(&id).await? {
+        return Ok(None);
+    }
+    let left = request
+        .max_duration_seconds
+        .saturating_sub(store.active_seconds(&id).await?);
+    Ok(Some(Duration::from_secs(left) + HUNG_SCAN_GRACE))
+}
+
+#[derive(Debug)]
+struct CrawlHung;
+impl std::fmt::Display for CrawlHung {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("crawl did not return in time")
+    }
+}
+impl std::error::Error for CrawlHung {}
+
+/// Waits for a claimed job's crawl, for at most `limit`. `None` is a clean stop:
+/// the job is back in the queue and the worker must end. An open scan then keeps
+/// its working time since the last saved page, which the dropped crawl cannot save.
+async fn run_crawl<T>(
+    store: &Store,
+    id: &str,
+    stopped: &mut watch::Receiver<bool>,
+    limit: Option<Duration>,
+    crawl: impl std::future::Future<Output = Result<T>>,
+) -> Result<Option<Result<T>>> {
+    let prior = match store.active_seconds(id).await {
+        Ok(prior) => prior,
+        Err(error) => return Ok(Some(Err(error))),
+    };
+    let started = std::time::Instant::now();
+    let bounded = async {
+        match limit {
+            Some(limit) => tokio::time::timeout(limit, crawl)
+                .await
+                .unwrap_or_else(|_| Err(CrawlHung.into())),
+            None => crawl.await,
+        }
+    };
+    tokio::select! {
+        result = bounded => Ok(Some(result)),
+        _ = stopped.changed() => {
+            if store.is_open_scan(id).await? {
+                let active = prior + started.elapsed().as_secs();
+                store.set_active_seconds(id, active).await?;
+            }
+            store.release(id).await?;
+            Ok(None)
         }
     }
 }
@@ -862,6 +953,104 @@ mod tests {
             crawl_failure_reason(&anyhow::anyhow!("path /secret")),
             "unclassified"
         );
+    }
+
+    /// A claimed job from `scan`, and the worker's stop channel.
+    async fn claimed_scan(scan: Option<&str>) -> Result<(tempfile::TempDir, Store, CrawlRequest)> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("s.sqlite").to_str().unwrap()).await?;
+        let report: seosmith::model::Report =
+            serde_json::from_str(include_str!("../fixtures/contracts/legacy.json"))?;
+        store.submit(&report.request).await?;
+        sqlx::query("UPDATE jobs SET scan=?")
+            .bind(scan)
+            .execute(&store.0)
+            .await?;
+        let request = store.claim().await?.unwrap();
+        Ok((dir, store, request))
+    }
+
+    #[tokio::test]
+    async fn only_an_open_scan_limits_the_crawl_to_remaining_time_and_grace() -> Result<()> {
+        for scan in [None, Some("closed")] {
+            let (_dir, store, request) = claimed_scan(scan).await?;
+            assert_eq!(crawl_limit(&store, &request).await?, None);
+        }
+        let (_dir, store, request) = claimed_scan(Some("open")).await?;
+        let full = Duration::from_secs(request.max_duration_seconds) + Duration::from_mins(10);
+        assert_eq!(crawl_limit(&store, &request).await?, Some(full));
+        let id = request.request_id.to_string();
+        store.set_active_seconds(&id, 4).await?;
+        assert_eq!(
+            crawl_limit(&store, &request).await?,
+            full.checked_sub(Duration::from_secs(4))
+        );
+        store.set_active_seconds(&id, 1_000_000).await?;
+        assert_eq!(
+            crawl_limit(&store, &request).await?,
+            Some(Duration::from_mins(10))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_hung_crawl_is_abandoned_after_the_limit() -> Result<()> {
+        let (_dir, store, request) = claimed_scan(Some("open")).await?;
+        let id = request.request_id.to_string();
+        let (_stop, mut stopped) = watch::channel(false);
+        let result = run_crawl::<()>(
+            &store,
+            &id,
+            &mut stopped,
+            Some(Duration::from_millis(50)),
+            std::future::pending(),
+        )
+        .await?
+        .expect("not a stop");
+        assert_eq!(crawl_failure_reason(&result.unwrap_err()), "crawl_hung");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_clean_stop_during_a_crawl_releases_the_job() -> Result<()> {
+        let (_dir, store, request) = claimed_scan(Some("open")).await?;
+        let id = request.request_id.to_string();
+        let (stop, mut stopped) = watch::channel(false);
+        stop.send(true)?;
+        let result =
+            run_crawl::<()>(&store, &id, &mut stopped, None, std::future::pending()).await?;
+        assert!(result.is_none());
+        let (state, starts): (String, i64) = sqlx::query_as("SELECT state,starts FROM jobs")
+            .fetch_one(&store.0)
+            .await?;
+        assert_eq!((state.as_str(), starts), ("queued", 0));
+        Ok(())
+    }
+
+    /// The last page can be long ago: the crawl saves its time only with a page.
+    #[tokio::test]
+    async fn a_clean_stop_saves_the_working_time_of_an_open_scan() -> Result<()> {
+        for (scan, least) in [(Some("open"), 31), (None, 30)] {
+            let (_dir, store, request) = claimed_scan(scan).await?;
+            let id = request.request_id.to_string();
+            store.set_active_seconds(&id, 30).await?;
+            let (stop, mut stopped) = watch::channel(false);
+            let stopping = async {
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                stop.send(true)
+            };
+            let (result, sent) = tokio::join!(
+                run_crawl::<()>(&store, &id, &mut stopped, None, std::future::pending()),
+                stopping
+            );
+            sent?;
+            assert!(result?.is_none());
+            let saved = store.active_seconds(&id).await?;
+            assert!(saved >= least, "saved {saved}");
+            // Jobs that are not from HTP keep what the last page saved.
+            assert!(scan.is_some() || saved == 30, "saved {saved}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
