@@ -21,6 +21,10 @@ const INVALID_REQUEST: &str = "invalid_scan_request";
 /// How often a refused scan is reported before it is left to HTP, which hands
 /// it out again.
 const REFUSAL_TRIES: u8 = 3;
+/// How often saving a claimed scan is tried before HTP is asked for it again.
+/// HTP counts how often it hands a scan out, which ends one that can never be
+/// saved.
+const SAVE_TRIES: u8 = 5;
 
 /// A failed request. Fixed words only: the address and the answer are never
 /// part of it.
@@ -40,6 +44,41 @@ impl std::fmt::Display for ScanError {
     }
 }
 impl std::error::Error for ScanError {}
+
+/// A fixed label for the kind of a failed step, never the error's own message:
+/// the store's can hold saved content.
+fn reason(error: &anyhow::Error) -> String {
+    for cause in error.chain() {
+        if let Some(error) = cause.downcast_ref::<ScanError>() {
+            return error.to_string();
+        }
+        if let Some(error) = cause.downcast_ref::<sqlx::Error>() {
+            return store_reason(error).into();
+        }
+        if cause.is::<serde_json::Error>() {
+            return "decode_error".into();
+        }
+    }
+    "unclassified".into()
+}
+
+fn store_reason(error: &sqlx::Error) -> &'static str {
+    let code = match error {
+        sqlx::Error::Database(error) => error.code().and_then(|code| code.parse::<u32>().ok()),
+        sqlx::Error::PoolTimedOut => return "store_busy",
+        sqlx::Error::Io(_) => return "store_io_error",
+        _ => None,
+    };
+    // SQLite's primary result code is the low byte of the extended one.
+    match code.map(|code| code & 0xff) {
+        Some(5 | 6) => "store_busy",
+        Some(8) => "store_read_only",
+        Some(10) => "store_io_error",
+        Some(11 | 26) => "store_corrupt",
+        Some(13) => "store_full",
+        _ => "store_error",
+    }
+}
 
 /// HTP's scanner routes. `base` ends in `/integrations/seosmith/scans`.
 pub struct ScanClient {
@@ -155,7 +194,9 @@ pub async fn run_scans(
         backoff: timing.idle,
         retry_at: Instant::now(),
         beat: None,
+        unsaved: None,
         refused: None,
+        logged: None,
     };
     // Dropping the loop also gives up the request or wait it is in.
     tokio::select! {
@@ -176,20 +217,23 @@ struct Scans {
     retry_at: Instant,
     /// The open scan and when it is next due for "still working".
     beat: Option<(Uuid, Instant)>,
+    /// A claimed scan that the store did not take yet, and the tries left.
+    unsaved: Option<(CrawlRequest, u8)>,
     /// A claimed scan that was not accepted, and the tries left to say so.
     refused: Option<(Uuid, u8)>,
+    /// Why the last step failed and when that was logged; `None` after a good one.
+    logged: Option<(String, Instant)>,
 }
 impl Scans {
     async fn run(&mut self) {
         loop {
-            if let Err(error) = self.step().await {
-                self.backoff = (self.backoff * 2).min(self.timing.max_backoff);
-                self.retry_at = Instant::now() + self.backoff;
-                // Anything but a request is the store, whose errors are not logged.
-                let reason = error
-                    .downcast_ref::<ScanError>()
-                    .map_or_else(|| "store error".into(), ToString::to_string);
-                tracing::warn!(reason, "scan queue step failed");
+            match self.step().await {
+                Ok(()) => self.logged = None,
+                Err(error) => {
+                    self.backoff = (self.backoff * 2).min(self.timing.max_backoff);
+                    self.retry_at = Instant::now() + self.backoff;
+                    self.log(reason(&error));
+                }
             }
             let now = Instant::now();
             let mut wake = now + self.timing.poll;
@@ -202,11 +246,26 @@ impl Scans {
         }
     }
 
+    /// Logs a failure, but not at every poll while it stays the same.
+    fn log(&mut self, reason: String) {
+        if self
+            .logged
+            .as_ref()
+            .is_some_and(|(last, at)| *last == reason && at.elapsed() < self.timing.max_backoff)
+        {
+            return;
+        }
+        tracing::warn!(reason, "scan queue step failed");
+        self.logged = Some((reason, Instant::now()));
+    }
+
     async fn step(&mut self) -> Result<()> {
         let Some((id, progress)) = self.store.open_scan().await? else {
             self.beat = None;
             return self.ask().await;
         };
+        // An open scan is a saved one, also when saving it reported an error.
+        self.unsaved = None;
         if progress == ScanProgress::Delivered {
             return self.close(id).await;
         }
@@ -218,6 +277,8 @@ impl Scans {
             match self.client.report(id).await {
                 Ok(true) => {}
                 Ok(false) => {
+                    // If the store fails here, HTP is asked again at the next poll.
+                    self.beat = None;
                     self.store.stop_scan(&id.to_string()).await?;
                     tracing::info!(run_id=%id, "scan stopped by HTP");
                     self.succeeded(Duration::ZERO);
@@ -249,6 +310,9 @@ impl Scans {
             self.succeeded(self.timing.idle);
             return Ok(());
         }
+        if let Some((request, tries)) = self.unsaved.take() {
+            return self.accept(request, tries).await;
+        }
         if !self.store.idle().await? {
             return Ok(());
         }
@@ -256,6 +320,11 @@ impl Scans {
             self.succeeded(self.timing.idle);
             return Ok(());
         };
+        self.accept(request, SAVE_TRIES).await
+    }
+
+    /// Saves a claimed scan, or keeps it for the next try when the store fails.
+    async fn accept(&mut self, request: CrawlRequest, tries: u8) -> Result<()> {
         let id = request.request_id;
         if request.validate().is_ok() && request.url.scheme() == "https" {
             match self.store.submit_scan(&request).await {
@@ -265,7 +334,10 @@ impl Scans {
                     return Ok(());
                 }
                 Err(error) if error.is::<RequestConflict>() => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.unsaved = (tries > 1).then_some((request, tries - 1));
+                    return Err(error);
+                }
             }
         }
         tracing::warn!(run_id=%id, code = INVALID_REQUEST, "scan not accepted");

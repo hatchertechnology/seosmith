@@ -3,7 +3,7 @@ use crate::{
     store::Store,
 };
 use anyhow::{Result, ensure};
-use reqwest::{Client, StatusCode, redirect::Policy};
+use reqwest::{Client, Response, StatusCode, redirect::Policy};
 use std::time::Duration;
 use url::Url;
 /// HTP's maximum decoded `report_json` size, in UTF-8 bytes.
@@ -39,6 +39,42 @@ impl std::fmt::Display for HtpStatus {
     }
 }
 impl std::error::Error for HtpStatus {}
+
+/// HTP was reached and says that this report took too long: to arrive, to check
+/// or to save. Retried like [`HtpStatus`], but for an HTP scan only a few times.
+#[derive(Debug)]
+pub struct HtpTooSlow;
+impl std::fmt::Display for HtpTooSlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTP took too long over the report")
+    }
+}
+impl std::error::Error for HtpTooSlow {}
+
+/// The error codes HTP sends with 503 for a report that took too long. Its other
+/// codes, and any 503 without one (a gateway's), are an outage.
+const TOO_SLOW: [&str; 3] = ["body_timeout", "validation_timeout", "commit_timeout"];
+
+/// The longest answer that is read.
+const MAX_ANSWER_BYTES: usize = 4096;
+
+async fn is_too_slow(mut response: Response) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Refusal {
+        error: String,
+    }
+    if response.status() != StatusCode::SERVICE_UNAVAILABLE {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if bytes.len() + chunk.len() > MAX_ANSWER_BYTES {
+            return false;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).is_ok_and(|Refusal { error }| TOO_SLOW.contains(&error.as_str()))
+}
 
 #[derive(Clone)]
 pub struct Delivery {
@@ -98,11 +134,20 @@ impl Delivery {
             {
                 return Err(HtpTerminal(status).into());
             }
-            status => return Err(HtpStatus(status).into()),
+            status => {
+                return Err(if is_too_slow(response).await {
+                    HtpTooSlow.into()
+                } else {
+                    HtpStatus(status).into()
+                });
+            }
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            ensure!(bytes.len() + chunk.len() <= 4096, "oversized receipt");
+            ensure!(
+                bytes.len() + chunk.len() <= MAX_ANSWER_BYTES,
+                "oversized receipt"
+            );
             bytes.extend_from_slice(&chunk);
         }
         let receipt: DeliveryReceipt = serde_json::from_slice(&bytes)?;
@@ -132,6 +177,14 @@ impl Delivery {
                 };
                 store.delivery_rejected(&id, &sha, code).await?;
                 tracing::warn!(run_id=%id, code, "HTP rejected the report; not retrying");
+            }
+            Err(error) if error.is::<HtpTooSlow>() => {
+                if store.retry_too_slow(&id, attempt).await? {
+                    let code = "report_upload_timeout";
+                    tracing::warn!(run_id=%id, code, "HTP delivery abandoned");
+                } else {
+                    tracing::warn!(run_id=%id,"HTP delivery failed");
+                }
             }
             Err(_) => {
                 if store.retry(&id, attempt).await? {

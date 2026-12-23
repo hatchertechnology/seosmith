@@ -172,14 +172,18 @@ Other HTTP errors, timeouts, redirects, oversized receipts, incorrect ID/digest 
 hour. A failed delivery never triggers another crawl. Reports are limited to
 16 MiB; oversized results stay checkpointed and require a smaller audit scope.
 Acknowledged local details expire after 30 days; compact idempotency records stay.
-Pending and rejected delivery data is never automatically expired (but see the
-send limit for HTP scans below). Rejected reports do
+The details of a scan that HTP asked for (below) expire 30 days after it was closed,
+however it ended. Other pending and rejected delivery data is never automatically
+expired. Rejected reports do
 not count against the delivery queue limit, but still consume storage; monitor the
 volume quota.
 
 The report of a scan that HTP asked for (below) is an exception to the retries: it
 is given up after 30 failed sends, about 24 hours, and the scan is reported as
-failed with `htp_delivery_expired`.
+failed with `htp_delivery_expired`. When HTP was reached but took too long over the
+report (503 with `body_timeout`, `validation_timeout` or `commit_timeout`), it is
+given up at the fifth such answer, after about 8 minutes, with
+`report_upload_timeout`, and HTP makes the site's next scan smaller.
 
 ## Taking scans from HTP
 
@@ -206,7 +210,9 @@ While the setting is present, HTP owns the queue: `POST /v1/runs` answers 409
 `{"error":"queue_owned_by_htp"}`. The status, report and cancel routes stay. To
 turn the feature off, unset `HTP_SCANS_URL` and restart.
 
-Without `HTP_SCANS_URL`, scheduling submits jobs through the private API.
+Without `HTP_SCANS_URL`, scheduling submits jobs through the private API. An HTP
+that has the scan queue refuses the schema 4 reports of such jobs with a final 409,
+because none of its scans is running for them.
 Seosmith exposes no public crawl API and has no scheduler of its own.
 
 ## Thor deployment

@@ -17,6 +17,25 @@ pub struct Store(pub SqlitePool);
 /// hours of trying, since the back-off grows to one hour.
 pub const MAX_SCAN_DELIVERY_ATTEMPTS: i64 = 30;
 
+/// An HTP scan's report is given up at this many answers that HTP was reached
+/// but took too long over it: after about 8 minutes, so a report that can never
+/// be accepted in time does not hold the queue for a day.
+pub const MAX_SCAN_SLOW_ANSWERS: i64 = 5;
+
+/// `$head`, the jobs whose details have expired, `$tail`. A delivered job expires
+/// 30 days after it was made. A scan expires 30 days after it was closed, however
+/// it ended; an open one never does.
+macro_rules! expired {
+    ($head:literal, $tail:literal) => {
+        concat!(
+            $head,
+            "((scan IS NULL AND delivery_state='delivered' AND created < unixepoch()-2592000)
+            OR (scan='closed' AND coalesce(closed_at,created) < unixepoch()-2592000))",
+            $tail
+        )
+    };
+}
+
 /// Where an open HTP scan stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScanProgress {
@@ -171,6 +190,11 @@ impl Store {
                 "ALTER TABLE jobs ADD COLUMN starts INTEGER NOT NULL DEFAULT 0",
             ),
             ("scan", "ALTER TABLE jobs ADD COLUMN scan TEXT"),
+            (
+                "slow_answers",
+                "ALTER TABLE jobs ADD COLUMN slow_answers INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("closed_at", "ALTER TABLE jobs ADD COLUMN closed_at INTEGER"),
         ] {
             if !job_columns
                 .iter()
@@ -250,6 +274,7 @@ impl Store {
                     delivery_state=CASE WHEN delivery_state!='delivered' THEN delivery_state WHEN report IS NULL THEN 'rejected' ELSE 'pending' END,
                     error=CASE WHEN delivery_state='delivered' AND report IS NULL THEN 'report_unavailable' ELSE error END,
                     attempts=CASE WHEN delivery_state='delivered' THEN 0 ELSE attempts END,
+                    slow_answers=CASE WHEN delivery_state='delivered' THEN 0 ELSE slow_answers END,
                     next_attempt=CASE WHEN delivery_state='delivered' THEN 0 ELSE next_attempt END
                     WHERE id=?")
                     .bind(&id)
@@ -360,16 +385,18 @@ impl Store {
     /// HTP has the scan's outcome. Only for a scan that is
     /// [`ScanProgress::Delivered`] or [`ScanProgress::Failed`].
     pub async fn close_scan(&self, id: &str) -> Result<()> {
-        sqlx::query("UPDATE jobs SET scan='closed' WHERE id=? AND scan IS NOT NULL")
-            .bind(id)
-            .execute(&self.0)
-            .await?;
+        sqlx::query(
+            "UPDATE jobs SET scan='closed',closed_at=unixepoch() WHERE id=? AND scan IS NOT NULL",
+        )
+        .bind(id)
+        .execute(&self.0)
+        .await?;
         Ok(())
     }
     /// HTP no longer wants the scan: cancels its crawl and withholds an unsent
     /// report for good. One statement, so no send or crawl sees half of it.
     pub async fn stop_scan(&self, id: &str) -> Result<()> {
-        sqlx::query("UPDATE jobs SET scan='closed',
+        sqlx::query("UPDATE jobs SET scan='closed',closed_at=unixepoch(),
             state=CASE WHEN state IN ('queued','running') THEN 'cancelled' ELSE state END,
             delivery_state=CASE WHEN report IS NOT NULL AND delivery_state='pending' THEN 'rejected' ELSE delivery_state END,
             error=CASE WHEN report IS NOT NULL AND delivery_state='pending' THEN 'stopped_by_operator' ELSE error END
@@ -915,17 +942,31 @@ impl Store {
     /// Schedules another send. Returns true when this failure instead gave up an
     /// HTP scan's report, as `htp_delivery_expired`.
     pub async fn retry(&self, id: &str, attempt: i64) -> Result<bool> {
+        self.send_again(id, attempt, false).await
+    }
+    /// Like [`Self::retry`], for an answer that HTP was reached but took too long
+    /// over the report. Returns true when this one gave up an HTP scan's report,
+    /// as `report_upload_timeout`.
+    pub async fn retry_too_slow(&self, id: &str, attempt: i64) -> Result<bool> {
+        self.send_again(id, attempt, true).await
+    }
+    async fn send_again(&self, id: &str, attempt: i64, too_slow: bool) -> Result<bool> {
         let seconds = 30_i64
             .saturating_mul(2_i64.saturating_pow(u32::try_from(attempt.min(7))?))
             .min(3600);
-        // A scan that was stopped during the send is left as the stop wrote it.
+        // The right-hand sides all read the row as it was. A scan that was stopped
+        // during the send is left as the stop wrote it.
         let delivery: Option<String> = sqlx::query_scalar("UPDATE jobs SET attempts=attempts+1,next_attempt=unixepoch()+?1,
-            delivery_state=CASE WHEN scan IS NOT NULL AND attempts+1>=?2 THEN 'rejected' ELSE delivery_state END,
-            error=CASE WHEN scan IS NOT NULL AND attempts+1>=?2 THEN 'htp_delivery_expired' ELSE 'htp_delivery_failed' END
+            slow_answers=slow_answers+CASE WHEN scan IS NOT NULL THEN ?4 ELSE 0 END,
+            delivery_state=CASE WHEN scan IS NOT NULL AND (attempts+1>=?2 OR slow_answers+?4>=?5) THEN 'rejected' ELSE delivery_state END,
+            error=CASE WHEN scan IS NOT NULL AND slow_answers+?4>=?5 THEN 'report_upload_timeout'
+                WHEN scan IS NOT NULL AND attempts+1>=?2 THEN 'htp_delivery_expired' ELSE 'htp_delivery_failed' END
             WHERE id=?3 AND (scan IS NULL OR delivery_state='pending') RETURNING delivery_state")
             .bind(seconds)
             .bind(MAX_SCAN_DELIVERY_ATTEMPTS)
             .bind(id)
+            .bind(i64::from(too_slow))
+            .bind(MAX_SCAN_SLOW_ANSWERS)
             .fetch_optional(&self.0)
             .await?;
         Ok(delivery.as_deref() == Some("rejected"))
@@ -933,13 +974,32 @@ impl Store {
     pub async fn prune(&self) -> Result<()> {
         // Never expire pending deliveries. Keep compact idempotency tombstones indefinitely.
         // An open scan keeps everything until HTP has its outcome.
-        // Evidence rows go with the frontier rows of the same delivered jobs.
-        sqlx::query("DELETE FROM local_page_evidence WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND scan IS NOT 'open' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
-        sqlx::query("DELETE FROM local_sitemap_run WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND scan IS NOT 'open' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
-        sqlx::query("DELETE FROM local_robots_run WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND scan IS NOT 'open' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
-        sqlx::query("DELETE FROM local_evidence_usage WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND scan IS NOT 'open' AND created < unixepoch()-2592000 AND execution_mode='standard')").execute(&self.0).await?;
-        sqlx::query("DELETE FROM frontier WHERE job_id IN (SELECT id FROM jobs WHERE delivery_state='delivered' AND scan IS NOT 'open' AND created < unixepoch()-2592000)").execute(&self.0).await?;
-        sqlx::query("UPDATE jobs SET report=NULL WHERE delivery_state='delivered' AND scan IS NOT 'open' AND created < unixepoch()-2592000").execute(&self.0).await?;
+        // Evidence rows go with the frontier rows of the same jobs.
+        for sql in [
+            expired!(
+                "DELETE FROM local_page_evidence WHERE job_id IN (SELECT id FROM jobs WHERE execution_mode='standard' AND ",
+                ")"
+            ),
+            expired!(
+                "DELETE FROM local_sitemap_run WHERE job_id IN (SELECT id FROM jobs WHERE execution_mode='standard' AND ",
+                ")"
+            ),
+            expired!(
+                "DELETE FROM local_robots_run WHERE job_id IN (SELECT id FROM jobs WHERE execution_mode='standard' AND ",
+                ")"
+            ),
+            expired!(
+                "DELETE FROM local_evidence_usage WHERE job_id IN (SELECT id FROM jobs WHERE execution_mode='standard' AND ",
+                ")"
+            ),
+            expired!(
+                "DELETE FROM frontier WHERE job_id IN (SELECT id FROM jobs WHERE ",
+                ")"
+            ),
+            expired!("UPDATE jobs SET report=NULL WHERE ", ""),
+        ] {
+            sqlx::query(sql).execute(&self.0).await?;
+        }
         Ok(())
     }
     pub async fn ping(&self) -> Result<()> {

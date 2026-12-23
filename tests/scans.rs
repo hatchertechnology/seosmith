@@ -17,6 +17,7 @@ use seosmith::{
     scans::{ScanClient, ScanTiming, run_scans},
     store::{JobView, MAX_SCAN_DELIVERY_ATTEMPTS, ScanProgress, Store},
 };
+use serde_json::json;
 use sqlx::Row;
 use std::{
     collections::VecDeque,
@@ -81,13 +82,17 @@ async fn opening_an_old_database_adds_the_columns_once() -> Result<()> {
     let path = path.to_str().unwrap();
     Store::open(path).await?.0.close().await;
     let store = Store::open(path).await?;
-    let row = sqlx::query("SELECT report,active_seconds,starts,scan FROM jobs WHERE id='old'")
-        .fetch_one(&store.0)
-        .await?;
+    let row = sqlx::query(
+        "SELECT report,active_seconds,starts,scan,slow_answers,closed_at FROM jobs WHERE id='old'",
+    )
+    .fetch_one(&store.0)
+    .await?;
     assert_eq!(row.get::<String, _>("report"), "kept");
     assert_eq!(row.get::<i64, _>("active_seconds"), 0);
     assert_eq!(row.get::<i64, _>("starts"), 0);
     assert_eq!(row.get::<Option<String>, _>("scan"), None);
+    assert_eq!(row.get::<i64, _>("slow_answers"), 0);
+    assert_eq!(row.get::<Option<i64>, _>("closed_at"), None);
     Ok(())
 }
 
@@ -534,7 +539,7 @@ async fn a_delivered_scan_whose_report_was_pruned_fails_with_report_unavailable(
     let (r, id) = saved_scan(&store).await?;
     assert!(htp(StatusCode::OK, None).await?.tick(&store).await?);
     store.close_scan(&id).await?;
-    sqlx::query("UPDATE jobs SET created=unixepoch()-2592001")
+    sqlx::query("UPDATE jobs SET closed_at=unixepoch()-2592001")
         .execute(&store.0)
         .await?;
     store.prune().await?;
@@ -557,10 +562,94 @@ async fn pruning_leaves_an_open_scan_alone() -> Result<()> {
     store.prune().await?;
     assert!(store.report(&id).await?.is_some());
     assert!(store.next(&id).await?.is_some());
-    store.close_scan(&id).await?;
+    Ok(())
+}
+
+/// The rows a job has besides its own: pages and the four kinds of evidence.
+async fn detail_rows(store: &Store, id: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM frontier WHERE job_id=?1)
+            +(SELECT count(*) FROM local_page_evidence WHERE job_id=?1)
+            +(SELECT count(*) FROM local_sitemap_run WHERE job_id=?1)
+            +(SELECT count(*) FROM local_robots_run WHERE job_id=?1)
+            +(SELECT count(*) FROM local_evidence_usage WHERE job_id=?1)",
+    )
+    .bind(id)
+    .fetch_one(&store.0)
+    .await?)
+}
+
+#[tokio::test]
+async fn closed_scans_are_pruned_thirty_days_after_they_finished() -> Result<()> {
+    let (_d, store) = store().await?;
+    // Each way a scan ends, and an operator's own rejected job.
+    let (_, delivered) = saved_scan(&store).await?;
+    assert!(htp(StatusCode::OK, None).await?.tick(&store).await?);
+    store.close_scan(&delivered).await?;
+    let (rejected, rejected_id) = saved_scan(&store).await?;
+    assert!(htp(StatusCode::CONFLICT, None).await?.tick(&store).await?);
+    store.close_scan(&rejected_id).await?;
+    let (_, unsent) = saved_scan(&store).await?;
+    store.stop_scan(&unsent).await?;
+    let stopped = request(5, 0);
+    store.submit_scan(&stopped).await?;
+    store.stop_scan(&stopped.request_id.to_string()).await?;
+    let failed_scan = request(5, 0);
+    let failed_id = failed_scan.request_id.to_string();
+    store.submit_scan(&failed_scan).await?;
+    store.claim().await?.unwrap();
+    store
+        .fail_with(&failed_id, JobErrorCode::StoreError)
+        .await?;
+    store.close_scan(&failed_id).await?;
+    let own = request(5, 0);
+    let own_id = own.request_id.to_string();
+    store.submit(&own).await?;
+    save_report(&store, &own, "completed").await?;
+    assert!(htp(StatusCode::CONFLICT, None).await?.tick(&store).await?);
+
+    let scans = [
+        delivered,
+        rejected_id.clone(),
+        unsent,
+        stopped.request_id.to_string(),
+        failed_id,
+    ];
+    for id in scans.iter().chain([&own_id]) {
+        for insert in [
+            "INSERT INTO local_page_evidence(job_id,url,evidence) VALUES(?,'u','{}')",
+            "INSERT INTO local_sitemap_run(job_id,evidence) VALUES(?,'{}')",
+            "INSERT INTO local_robots_run(job_id,evidence) VALUES(?,'{}')",
+            "INSERT INTO local_evidence_usage(job_id,evidence_bytes) VALUES(?,2)",
+        ] {
+            sqlx::query(insert).bind(id).execute(&store.0).await?;
+        }
+        assert_eq!(detail_rows(&store, id).await?, 5);
+    }
+    // Received long ago, finished 29 days and 23 hours ago.
+    sqlx::query("UPDATE jobs SET created=0,closed_at=closed_at-2588400 WHERE scan='closed'")
+        .execute(&store.0)
+        .await?;
+    sqlx::query("UPDATE jobs SET created=0 WHERE scan IS NULL")
+        .execute(&store.0)
+        .await?;
     store.prune().await?;
-    assert!(store.report(&id).await?.is_none());
-    assert!(store.next(&id).await?.is_none());
+    for id in &scans {
+        assert_eq!(detail_rows(&store, id).await?, 5);
+    }
+    sqlx::query("UPDATE jobs SET closed_at=closed_at-7200 WHERE scan='closed'")
+        .execute(&store.0)
+        .await?;
+    store.prune().await?;
+    for id in &scans {
+        assert_eq!(detail_rows(&store, id).await?, 0);
+        assert!(store.report(id).await?.is_none());
+    }
+    assert_eq!(detail_rows(&store, &own_id).await?, 5);
+    assert!(store.report(&own_id).await?.is_some());
+    // The outcome stays, for a scan that HTP hands out again.
+    store.submit_scan(&rejected).await?;
+    assert_eq!(progress(&store).await?, failed("htp_delivery_conflict"));
     Ok(())
 }
 
@@ -637,6 +726,170 @@ async fn thirtieth_failed_delivery_gives_up_with_htp_delivery_expired() -> Resul
         .await?;
     assert!(!store.retry(&id, 28).await?);
     assert!(store.retry(&id, 29).await?);
+    Ok(())
+}
+
+/// Stand-in HTP that gives these answers in turn, the last one for ever.
+async fn answering(answers: &[(u16, &str)]) -> Result<Delivery> {
+    let mut left: VecDeque<(u16, String)> =
+        answers.iter().map(|(s, b)| (*s, (*b).into())).collect();
+    let last = left.back().cloned().unwrap();
+    let script = Arc::new(Mutex::new(move || {
+        left.pop_front().unwrap_or_else(|| last.clone())
+    }));
+    let app = Router::new().route(
+        "/policy-audits",
+        post(move |Json(body): Json<DeliveryEnvelope>| async move {
+            let (status, text) = (script.lock().unwrap())();
+            let receipt =
+                json!({"delivery_id": body.delivery_id, "sha256": body.sha256, "accepted": true});
+            let text = if status == 200 {
+                receipt.to_string()
+            } else {
+                text
+            };
+            (StatusCode::from_u16(status).unwrap(), text)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/policy-audits", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Delivery::new(url.parse()?, "t".repeat(32))
+}
+
+const TOO_SLOW: [(u16, &str); 3] = [
+    (503, r#"{"error":"body_timeout"}"#),
+    (503, r#"{"error":"validation_timeout"}"#),
+    (503, r#"{"error":"commit_timeout"}"#),
+];
+
+/// Sends the due report `n` times, without the back-off.
+async fn send(delivery: &Delivery, store: &Store, n: usize) -> Result<()> {
+    for _ in 0..n {
+        sqlx::query("UPDATE jobs SET next_attempt=0")
+            .execute(&store.0)
+            .await?;
+        assert!(delivery.tick(store).await?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn four_too_slow_answers_then_success_delivers() -> Result<()> {
+    for slow in TOO_SLOW {
+        let (_d, store) = store().await?;
+        let (r, id) = saved_scan(&store).await?;
+        let delivery = answering(&[slow, slow, slow, slow, (200, "")]).await?;
+        send(&delivery, &store, 4).await?;
+        assert_eq!(progress(&store).await?, ScanProgress::Working);
+        send(&delivery, &store, 1).await?;
+        assert_eq!(progress(&store).await?, ScanProgress::Delivered);
+        // Handed out again, the same report starts with a clean count.
+        store.close_scan(&id).await?;
+        store.submit_scan(&r).await?;
+        send(&answering(&[slow]).await?, &store, 4).await?;
+        assert_eq!(progress(&store).await?, ScanProgress::Working);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_fifth_too_slow_answer_ends_the_scan() -> Result<()> {
+    let [body, validation, commit] = TOO_SLOW;
+    let down = (503, r#"{"error":"unavailable"}"#);
+    for answers in [
+        vec![body; 5],
+        vec![validation; 5],
+        vec![commit; 5],
+        // The count is of all such answers, whatever came between them.
+        vec![body, down, validation, commit, down, body, validation],
+    ] {
+        let (_d, store) = store().await?;
+        let (_, id) = saved_scan(&store).await?;
+        let delivery = answering(&answers).await?;
+        send(&delivery, &store, answers.len() - 1).await?;
+        assert_eq!(progress(&store).await?, ScanProgress::Working);
+        send(&delivery, &store, 1).await?;
+        assert_eq!(progress(&store).await?, failed("report_upload_timeout"));
+        assert_eq!(view(&store, &id).await?.delivery_state, "rejected");
+        assert!(store.pending().await?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_outage_never_counts_as_too_slow() -> Result<()> {
+    for outage in [
+        (503, r#"{"error":"unavailable"}"#),
+        (503, r#"{"error":"validation_unavailable"}"#),
+        (503, r#"{"error":"validator_disabled"}"#),
+        (503, r#"{"error":"policy_receiver_unavailable"}"#),
+        (503, r#"{"error":"busy"}"#),
+        (429, r#"{"error":"busy"}"#),
+        // A gateway, whatever its page says.
+        (502, r#"{"error":"body_timeout"}"#),
+        (504, r#"{"error":"commit_timeout"}"#),
+        (408, ""),
+        (503, ""),
+        (503, "<html>body_timeout</html>"),
+        (503, r#""body_timeout""#),
+    ] {
+        let (_d, store) = store().await?;
+        let (_, id) = saved_scan(&store).await?;
+        send(&answering(&[outage]).await?, &store, 8).await?;
+        assert_eq!(progress(&store).await?, ScanProgress::Working, "{outage:?}");
+        assert_eq!(view(&store, &id).await?.attempts, 8);
+        send(&answering(&[TOO_SLOW[0]]).await?, &store, 4).await?;
+        assert_eq!(progress(&store).await?, ScanProgress::Working, "{outage:?}");
+    }
+    // Nobody answers at all.
+    let (_d, store) = store().await?;
+    saved_scan(&store).await?;
+    let nobody = Delivery::new("http://127.0.0.1:1/policy-audits".parse()?, "t".repeat(32))?;
+    send(&nobody, &store, 8).await?;
+    assert_eq!(progress(&store).await?, ScanProgress::Working);
+    Ok(())
+}
+
+#[tokio::test]
+async fn other_jobs_keep_retrying_after_too_slow_answers() -> Result<()> {
+    let (_d, store) = store().await?;
+    let r = request(5, 0);
+    let id = r.request_id.to_string();
+    store.submit(&r).await?;
+    save_report(&store, &r, "completed").await?;
+    send(&answering(&TOO_SLOW).await?, &store, 8).await?;
+    let job = view(&store, &id).await?;
+    assert_eq!((job.delivery_state.as_str(), job.attempts), ("pending", 8));
+    assert_eq!(job.error.as_deref(), Some("htp_delivery_failed"));
+    Ok(())
+}
+
+/// HTP answers `body_timeout` while the report is still being sent.
+#[tokio::test]
+async fn an_answer_during_the_upload_is_read() -> Result<()> {
+    let (_d, store) = store().await?;
+    let (_, id) = saved_scan(&store).await?;
+    // More than the socket buffers hold.
+    sqlx::query("UPDATE jobs SET report=? WHERE id=?")
+        .bind("x".repeat(30 * 1024 * 1024))
+        .bind(&id)
+        .execute(&store.0)
+        .await?;
+    let app = Router::new().route(
+        "/policy-audits",
+        post(|request: Request| async move {
+            let _unread = request;
+            tokio::time::sleep(ms(200)).await;
+            (StatusCode::SERVICE_UNAVAILABLE, TOO_SLOW[0].1)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/policy-audits", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let delivery = Delivery::new(url.parse()?, "t".repeat(32))?;
+    send(&delivery, &store, 5).await?;
+    assert_eq!(progress(&store).await?, failed("report_upload_timeout"));
     Ok(())
 }
 
@@ -1030,14 +1283,22 @@ async fn continue_false_stops_the_scan_and_the_next_claim_follows() -> Result<()
     let htp = Htp::start().await?;
     let (_, id) = hand_out(&htp);
     let (next, next_id) = hand_out(&htp);
-    htp.set(|s| s.report.next.push_back(ok(r#"{"continue":false}"#)));
-    // The first crawl has not noticed the stop when the next scan is taken.
     let task = Task::start(&store, &htp, fast());
+    htp.wait(&format!("report {id}"), 1).await;
+    // A crawl that never looks whether it was cancelled.
+    assert_eq!(
+        store.claim().await?.map(|r| r.request_id.to_string()),
+        Some(id.clone())
+    );
+    htp.set(|s| s.report.next.push_back(ok(r#"{"continue":false}"#)));
     htp.wait("claim", 2).await;
     htp.wait(&format!("report {next_id}"), 1).await;
     assert_eq!(view(&store, &id).await?.state, "cancelled");
     assert_eq!(scan_column(&store, &id).await, "closed");
-    assert_eq!(htp.count(&format!("report {id}")), 1);
+    // Nothing more is said about it.
+    let reports = htp.count(&format!("report {id}"));
+    htp.more(&format!("report {next_id}"), 3).await;
+    assert_eq!(htp.count(&format!("report {id}")), reports);
     assert_eq!(store.claim().await?, Some(next));
     task.stop().await
 }
@@ -1062,6 +1323,105 @@ async fn a_local_failure_is_reported_until_htp_answers() -> Result<()> {
     let sent = format!("fail {id} report_byte_limit");
     assert_eq!(htp.fails(), vec![sent; 4]);
     htp.more("claim", 1).await;
+    task.stop().await
+}
+
+#[tokio::test]
+async fn a_report_htp_is_too_slow_for_is_reported_and_the_next_claim_follows() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    let task = Task::start(&store, &htp, fast());
+    let (r, id) = hand_out(&htp);
+    htp.wait("report", 1).await;
+    save_report(&store, &r, "completed").await?;
+    send(&answering(&[TOO_SLOW[0]]).await?, &store, 5).await?;
+    closed(&store, &id).await;
+    assert_eq!(htp.fails(), [format!("fail {id} report_upload_timeout")]);
+    htp.more("claim", 1).await;
+    task.stop().await
+}
+
+async fn sql(store: &Store, statement: &'static str) -> Result<()> {
+    sqlx::raw_sql(statement).execute(&store.0).await?;
+    Ok(())
+}
+
+const NO_NEW_JOBS: &str =
+    "CREATE TRIGGER broken BEFORE INSERT ON jobs BEGIN SELECT RAISE(ABORT,'private detail'); END";
+
+#[tokio::test]
+async fn a_claimed_scan_that_could_not_be_saved_is_kept() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    sql(&store, NO_NEW_JOBS).await?;
+    let (r, id) = hand_out(&htp);
+    let timing = ScanTiming {
+        idle: ms(200),
+        max_backoff: ms(400),
+        ..fast()
+    };
+    let task = Task::start(&store, &htp, timing);
+    htp.wait("claim", 1).await;
+    tokio::time::sleep(ms(100)).await;
+    assert_eq!(job_count(&store).await?, 0);
+    sql(&store, "DROP TRIGGER broken").await?;
+    htp.wait(&format!("report {id}"), 1).await;
+    assert_eq!(htp.count("claim"), 1, "HTP was not asked again");
+    assert_eq!(store.claim().await?, Some(r));
+    // Once saved it is forgotten: it does not come back after it ended.
+    store.fail_with(&id, JobErrorCode::StoreError).await?;
+    closed(&store, &id).await;
+    htp.more("claim", 2).await;
+    assert_eq!(scan_column(&store, &id).await, "closed");
+    task.stop().await
+}
+
+/// HTP counts how often it hands a scan out, so a scan that can never be saved
+/// has to go back to it at some point.
+#[tokio::test]
+async fn a_scan_that_can_never_be_saved_is_asked_for_again() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    sql(&store, NO_NEW_JOBS).await?;
+    htp.set(|s| s.claim = Route::always(scan(&request(5, 0))));
+    let task = Task::start(&store, &htp, fast());
+    htp.wait("claim", 3).await;
+    assert_eq!(htp.count("fail"), 0);
+    task.stop().await
+}
+
+#[tokio::test]
+async fn a_stop_that_could_not_be_saved_is_asked_for_at_the_next_poll() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    let (_, id) = hand_out(&htp);
+    sql(&store, "CREATE TRIGGER broken BEFORE UPDATE ON jobs WHEN NEW.scan='closed' BEGIN SELECT RAISE(ABORT,'private detail'); END").await?;
+    htp.set(|s| s.report = Route::always(ok(r#"{"continue":false}"#)));
+    let timing = ScanTiming {
+        heartbeat: Duration::from_secs(600),
+        ..fast()
+    };
+    let task = Task::start(&store, &htp, timing);
+    htp.wait("report", 3).await;
+    assert_eq!(scan_column(&store, &id).await, "open");
+    sql(&store, "DROP TRIGGER broken").await?;
+    closed(&store, &id).await;
+    assert_eq!(view(&store, &id).await?.state, "cancelled");
+    task.stop().await
+}
+
+#[tokio::test]
+async fn a_store_error_does_not_end_the_task() -> Result<()> {
+    let (_d, store) = store().await?;
+    let htp = Htp::start().await?;
+    let (r, id) = hand_out(&htp);
+    let task = Task::start(&store, &htp, fast());
+    htp.wait("report", 1).await;
+    sql(&store, "ALTER TABLE jobs RENAME TO gone").await?;
+    tokio::time::sleep(ms(100)).await;
+    sql(&store, "ALTER TABLE gone RENAME TO jobs").await?;
+    htp.more(&format!("report {id}"), 3).await;
+    assert_eq!(store.claim().await?, Some(r));
     task.stop().await
 }
 

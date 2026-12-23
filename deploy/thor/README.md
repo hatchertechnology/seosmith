@@ -31,7 +31,7 @@ The pod keeps `readOnlyRootFilesystem: true`. A `tmp` `emptyDir` (`sizeLimit: 12
 `HTP_SCANS_URL` is not in `resources.yaml`; the rollout adds it. With it, the sender takes its work from HTP's queue for every website, using the same `HTP_INGEST_TOKEN` secret, which HTP must have registered as a worker. The route is outbound HTTPS to the same host as delivery, so the network policy does not change.
 
 - **Turn on:** confirm that the queue is empty (the query in step 4a) and take the state archive ("Recovery and rollback"). Add `HTP_SCANS_URL`, ending `/integrations/seosmith/scans`, to the sender's environment beside `HTP_INGEST_URL`, and sync the reviewed revision. The log says `taking scans from HTP`.
-- **Turn off:** remove the variable and sync. To stop scans at once without a deployment, disable the worker's row in HTP: the worker gets no more work and a running scan is told to stop.
+- **Turn off:** remove the variable and sync. `POST /v1/runs` then takes jobs again, but an HTP that has the scan queue refuses their reports with a final 409, because none of its scans is running for them. To stop scans at once without a deployment, disable the worker's row in HTP: the worker gets no more work and a running scan is told to stop.
 - **409 from `POST /v1/runs`** (`queue_owned_by_htp`) means the variable is set: HTP owns the queue, so request the scan in HTP. The status, report and cancel routes still work.
 
 A scan that is open when the variable is removed still finishes its crawl and its report is still delivered. If it does not end that way (the crawl failed, or HTP was not reached), HTP shows it as paused; when the variable is back, the sender carries on with it before it asks for another.
